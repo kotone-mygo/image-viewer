@@ -1,0 +1,67 @@
+# 影像檢視器
+
+一個 Linux 優先、個人使用的 Rust 影像檢視器；v1 只假設 sRGB、單視窗，規格見 `docs/spec/v1.md`。
+
+## Language
+
+> 「Backend」不單獨使用：解碼用 **ImageSource**／**Decoder**，顯示用 **Renderer**，只有指圖形 API 時才寫「wgpu backend」。
+
+**ImageSource**:
+使用者開啟的影像來源；能回答「有幾格」並依索引產出 **Frame**。單張圖、動畫、多頁文件都是 ImageSource。
+_Avoid_: backend, source, file
+
+**Decoder**:
+把某種格式變成 **Frame** 的具體實作；一個 **ImageSource** 背後就是一個 Decoder，依賴形態用 **Tier** 分級。
+_Avoid_: backend, codec, format handler
+
+**Frame**:
+管線的最小完整影像單位：一張點陣，加上它的方向與色彩中繼資料。
+_Avoid_: image, bitmap, picture
+
+**Page**:
+多頁文件中的一格；由 **ImageSource** 依請求尺寸 render 出來，而不是隨時間播放。
+_Avoid_: sheet, slide
+
+**Playback**:
+影片的播放工作階段（play／pause／seek／volume）；不是 **ImageSource**，因為它有自己的時鐘與音訊。
+_Avoid_: video source, player
+
+## 影像管線
+
+**Pyramid**:
+同一張圖的多層 **Level**，供不同縮放倍率取用。
+_Avoid_: mipmap chain, mip
+
+**Level**:
+**Pyramid** 的一層，解析度是前一層的一半。
+_Avoid_: mip level, zoom level
+
+**Tile**:
+從 **Level** 切出來、可獨立上傳與丟棄的方形顯示單位。
+_Avoid_: chunk, block
+
+## 執行
+
+**Decode lane**:
+唯一負責解碼與建立 **Pyramid** 的工作執行緒；一次只處理一張圖。
+_Avoid_: decode pool, decoder thread
+
+**Thumbnail lane**:
+專門產生目錄縮圖的工作執行緒；不與 **Decode lane** 共用運算池。
+_Avoid_: thumbnail worker
+
+**Generation**:
+每換一張圖就遞增的取消記號；worker 在檢查點比對它，過期的工作丟棄結果。
+_Avoid_: epoch, cache version
+
+## 顯示
+
+**Renderer**:
+把 **Level**／**Tile** 變成 texture 並畫到畫面的那層；唯一碰 egui 與 wgpu 的地方。
+_Avoid_: backend, view
+
+## 依賴
+
+**Tier**:
+依賴形態的分級：T0 純 Rust 內建、T1 feature gate 的純 Rust、T2 動態庫、T3 子行程、T4 串流。
+_Avoid_: dependency class, feature group
