@@ -15,8 +15,12 @@ _Avoid_: backend, source, file
 _Avoid_: backend, codec, format handler
 
 **Frame**:
-管線的最小完整影像單位：一張點陣，加上它的方向與色彩中繼資料。
+管線的最小完整影像單位：一張點陣，加上它的 **Orientation** 與色彩中繼資料。
 _Avoid_: image, bitmap, picture
+
+**Orientation**:
+**Frame** 內建的 EXIF 方向中繼資料；顯示時自動套用，使用者不直接編輯。
+_Avoid_: rotation, angle, transform
 
 **Page**:
 多頁文件中的一格；由 **ImageSource** 依請求尺寸 render 出來，而不是隨時間播放。
@@ -59,6 +63,24 @@ _Avoid_: epoch, cache version
 **Renderer**:
 把 **Level**／**Tile** 變成 texture 並畫到畫面的那層；唯一碰 egui 與 wgpu 的地方。
 _Avoid_: backend, view
+
+## 編輯
+
+**Edit**:
+會期內對目前 **Frame** 的非破壞性變更，v1 只有 **Rotation** 與 **Crop**；可 **Undo**，另存新檔時才落盤。
+_Avoid_: change, modification, operation
+
+**Rotation**:
+把影像轉 90° 整數倍的 **Edit**；與 **Orientation** 不同，它不是中繼資料，另存時才寫入檔案。
+_Avoid_: orientation, angle, transform
+
+**Crop**:
+框出影像子矩形的 **Edit**；非破壞性，另存時才寫入檔案。
+_Avoid_: trim, cut, selection
+
+**Undo**:
+把最近一筆 **Edit** 從目前畫面復原；範圍限於本會期，不含檔案本身的歷史。
+_Avoid_: revert, rollback
 
 ## 依賴
 
