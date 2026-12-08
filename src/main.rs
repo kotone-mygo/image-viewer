@@ -331,6 +331,11 @@ impl Cmd {
     }
 
     pub(crate) fn enabled(self, app: &App) -> bool {
+        if app.crop_mode {
+            // Crop is modal inside the canvas: the crop bar owns apply/cancel
+            // and Enter/Esc, and no other command has a visible control.
+            return false;
+        }
         match self {
             Self::Prev | Self::Next => !app.entries.is_empty(),
             Self::ZoomIn
@@ -489,7 +494,9 @@ impl App {
         };
         if let Ok(p) = std::env::var("PROTO_SCREENSHOT") {
             app.screenshot = Some((PathBuf::from(p), 2.5));
-            app.welcomed = true;
+            // Screenshots normally skip the first-run toast; PROTO_TOAST keeps it
+            // so the toast itself can be checked.
+            app.welcomed = std::env::var("PROTO_TOAST").is_err();
         }
         if let Ok(v) = std::env::var("PROTO_PRESET") {
             app.preset = match v.to_ascii_uppercase().as_str() {
@@ -564,7 +571,7 @@ impl App {
     }
 
     pub(crate) fn select(&mut self, ctx: &egui::Context, i: usize) {
-        if i >= self.entries.len() {
+        if self.crop_mode || i >= self.entries.len() {
             return;
         }
         self.current = Some(i);
@@ -584,6 +591,10 @@ impl App {
     }
 
     pub(crate) fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.crop_mode {
+            // crop is modal: never swap the image out from under the draft
+            return;
+        }
         match samples::load_image(&path, self.max_tex_side) {
             Ok((raw, img)) => {
                 self.tex_seq += 1;
@@ -681,11 +692,12 @@ impl App {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
+        let crop_modal = self.crop_mode;
         let mut cmds: Vec<Cmd> = Vec::new();
         let (esc, enter) = ctx.input_mut(|i| {
             let esc = i.key_pressed(egui::Key::Escape);
             let enter = i.key_pressed(egui::Key::Enter);
-            if typing {
+            if typing || crop_modal {
                 return (esc, enter);
             }
             use egui::{Key, Modifiers};
@@ -840,6 +852,9 @@ impl App {
     }
 
     fn handle_dropped(&mut self, ctx: &egui::Context) {
+        if self.crop_mode {
+            return;
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -859,10 +874,12 @@ impl eframe::App for App {
         self.now = ctx.input(|i| i.time);
         if !self.welcomed && self.now > 0.0 {
             self.welcomed = true;
-            self.show_toast(
-                "原型：Alt+1/2/3 切換 preset，Alt+T／Alt+L 換樣式，? 看快捷鍵",
-                7.0,
-            );
+            let mut msg =
+                String::from("原型：Alt+1/2/3 切換 preset，Alt+T／Alt+L 換樣式，? 看快捷鍵");
+            if std::env::var("WAYLAND_DISPLAY").is_ok() {
+                msg.push_str("；此環境不支援拖放，請用「開啟檔案」或命令列參數");
+            }
+            self.show_toast(msg, 8.0);
         }
         self.max_tex_side = ctx.input(|i| i.max_texture_side as u32).max(64);
         if self.auto_open && self.now > 0.0 {
@@ -908,7 +925,9 @@ impl eframe::App for App {
                 .exact_size(self.density.px() + 40.0)
                 .show_separator_line(false)
                 .frame(egui::Frame::NONE.fill(theme::PANEL))
-                .show(ui, |ui| self.filmstrip(ui));
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(!self.crop_mode, |ui| self.filmstrip(ui));
+                });
         }
 
         if self.list_style == ListStyle::Rail && self.show_list {
@@ -917,7 +936,9 @@ impl eframe::App for App {
                 .resizable(false)
                 .show_separator_line(true)
                 .frame(egui::Frame::NONE.fill(theme::PANEL))
-                .show(ui, |ui| self.rail(ui));
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(!self.crop_mode, |ui| self.rail(ui));
+                });
         }
 
         if self.crop_mode && self.toolbar_style != ToolbarStyle::Floating {

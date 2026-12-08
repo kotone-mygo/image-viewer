@@ -314,14 +314,11 @@ impl App {
                         egui::ScrollArea::vertical()
                             .max_height(520.0)
                             .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    let w = self.density.px() + 30.0;
-                                    for i in 0..self.entries.len() {
-                                        if self.list_card(ui, i, w) {
-                                            let ctx = ui.ctx().clone();
-                                            self.select(&ctx, i);
-                                        }
-                                    }
+                                ui.add_enabled_ui(!self.crop_mode, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let w = self.density.px() + 30.0;
+                                        self.list_items(ui, w);
+                                    });
                                 });
                             });
                     });
@@ -696,6 +693,15 @@ impl App {
             .default_width(620.0)
             .show(ctx, |ui| {
                 ui.set_min_width(600.0);
+                if self.crop_mode {
+                    ui.label(
+                        egui::RichText::new(
+                            "裁切模式中：只有 Enter（套用）與 Esc（取消）有作用，其他動作暫時不可用。",
+                        )
+                        .color(theme::WARN),
+                    );
+                    ui.separator();
+                }
                 egui::Grid::new("cheat-grid")
                     .num_columns(3)
                     .striped(true)
