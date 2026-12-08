@@ -1,0 +1,32 @@
+[package]
+name = "ui-prototype"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Throwaway prototype for issue #6. Not part of the product.
+[workspace]
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+  "default_fonts",
+  "system_fonts",
+  "wayland",
+  "x11",
+  "wgpu",
+] }
+image = { version = "0.25", default-features = false, features = [
+  "jpeg",
+  "png",
+  "gif",
+  "bmp",
+  "webp",
+  "tiff",
+] }
+rfd = "0.18"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
