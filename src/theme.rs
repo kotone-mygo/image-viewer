@@ -37,6 +37,7 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
 
 pub(crate) fn apply_style(ctx: &egui::Context, px: f32) {
     ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.global_style_mut(|style| {
         style.text_styles = BTreeMap::from([
             (

@@ -496,7 +496,14 @@ impl App {
                 self.exec(ctx, Cmd::Open);
             }
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("或拖放檔案、或使用命令列參數").weak());
+            ui.label(
+                egui::RichText::new(if std::env::var("WAYLAND_DISPLAY").is_ok() {
+                    "或使用命令列參數"
+                } else {
+                    "或拖放檔案、或使用命令列參數"
+                })
+                .weak(),
+            );
             if std::env::var("WAYLAND_DISPLAY").is_ok() {
                 ui.add_space(10.0);
                 ui.label(
@@ -742,16 +749,6 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("主題").strong());
-                ui.label(egui::RichText::new("v1 只有深色（不跟隨系統）").weak());
-                ui.add_space(8.0);
-                ui.separator();
-                ui.label(
-                    egui::RichText::new("字型：Noto Sans TC 子集（OFL），系統字型 fallback")
-                        .small()
-                        .color(theme::MUTED),
-                );
             });
         self.settings = open;
     }

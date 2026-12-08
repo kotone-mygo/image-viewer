@@ -123,7 +123,7 @@ impl App {
             let (scroll, pinch, mods) =
                 ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.modifiers));
             if scroll != 0.0 && !mods.command {
-                let factor = 1.1f32.powf(scroll / 50.0);
+                let factor = 1.1f32.powf(scroll / 40.0);
                 if let Some(pos) = resp.hover_pos() {
                     self.zoom_at(factor, pos, rect);
                 }
@@ -143,11 +143,10 @@ impl App {
                 }
             }
         }
-        if resp.dragged() {
+        if resp.dragged_by(egui::PointerButton::Primary)
+            || resp.dragged_by(egui::PointerButton::Middle)
+        {
             self.pan += resp.drag_delta();
-        }
-        if resp.hovered() && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) {
-            self.pan += ctx.input(|i| i.pointer.delta());
         }
         if resp.hovered() {
             ctx.set_cursor_icon(if resp.dragged() {
@@ -221,9 +220,19 @@ impl App {
     pub(crate) fn crop_ratio_screen(&self) -> Option<f32> {
         match self.crop_ratio {
             CropRatio::Free => None,
-            CropRatio::Original => self.disp_px().map(|(w, h)| w as f32 / h.max(1) as f32),
+            CropRatio::Original => self.source_aspect(),
             r => r.ratio(),
         }
+    }
+
+    fn source_aspect(&self) -> Option<f32> {
+        let l = self.loaded.as_ref()?;
+        let (w, h) = if self.edits.rotation % 2 == 1 {
+            (l.dims[1], l.dims[0])
+        } else {
+            (l.dims[0], l.dims[1])
+        };
+        Some(w as f32 / h.max(1) as f32)
     }
 
     pub(crate) fn reshape_crop_to_ratio(&mut self) {
