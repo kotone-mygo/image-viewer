@@ -47,6 +47,13 @@ pub(crate) fn scan(dir: &Path) -> Vec<Entry> {
     out
 }
 
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("?")
+        .to_owned()
+}
+
 pub(crate) fn load_image(
     path: &Path,
     max_side: u32,

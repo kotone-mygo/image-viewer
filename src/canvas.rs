@@ -41,7 +41,7 @@ impl App {
             return;
         };
         let ppp = self.ppp;
-        let base = Vec2::new(dw as f32 / ppp, dh as f32 / ppp);
+        let base = self.base_pts(dw, dh);
         if self.fit_mode {
             self.zoom =
                 ((rect.width() / base.x).min(rect.height() / base.y)).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -136,7 +136,8 @@ impl App {
         if resp.double_clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if self.fit_mode {
-                    self.set_zoom_at(1.0, pos, rect);
+                    let factor = 1.0 / self.zoom.max(1e-6);
+                    self.zoom_at(factor, pos, rect);
                 } else {
                     self.fit_mode = true;
                 }
@@ -157,6 +158,10 @@ impl App {
         }
     }
 
+    fn base_pts(&self, dw: u32, dh: u32) -> Vec2 {
+        Vec2::new(dw as f32 / self.ppp, dh as f32 / self.ppp)
+    }
+
     pub(crate) fn zoom_at(&mut self, factor: f32, pos: Pos2, canvas: Rect) {
         let Some((dw, dh)) = self.disp_px() else {
             return;
@@ -174,11 +179,6 @@ impl App {
         let new_size = base * new_zoom;
         let new_min = pos - Vec2::new(anchor.x * new_size.x, anchor.y * new_size.y);
         self.pan = (new_min + new_size * 0.5) - canvas.center();
-    }
-
-    fn set_zoom_at(&mut self, zoom: f32, pos: Pos2, canvas: Rect) {
-        let factor = zoom / self.zoom.max(1e-6);
-        self.zoom_at(factor, pos, canvas);
     }
 
     // ------------------------------------------------------------ crop
@@ -319,7 +319,7 @@ impl App {
 
 // ---------------------------------------------------------------- helpers
 
-pub(crate) fn zoom_by(app: &mut App, _ctx: &egui::Context, factor: f32) {
+pub(crate) fn zoom_by(app: &mut App, factor: f32) {
     let canvas = app.canvas_rect;
     if canvas.is_positive() {
         app.zoom_at(factor, canvas.center(), canvas);

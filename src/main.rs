@@ -218,7 +218,7 @@ impl Edits {
 pub(crate) struct Loaded {
     pub(crate) linear: egui::TextureHandle,
     pub(crate) nearest: egui::TextureHandle,
-    pub(crate) raw: [u32; 2],
+    pub(crate) dims: [u32; 2],
     pub(crate) name: String,
     pub(crate) format: String,
 }
@@ -509,7 +509,7 @@ impl App {
     /// Displayed (cropped + rotated) image size in pixels.
     pub(crate) fn disp_px(&self) -> Option<(u32, u32)> {
         let l = self.loaded.as_ref()?;
-        let (mut w, mut h) = (l.raw[0], l.raw[1]);
+        let (mut w, mut h) = (l.dims[0], l.dims[1]);
         if self.edits.rotation % 2 == 1 {
             std::mem::swap(&mut w, &mut h);
         }
@@ -597,11 +597,7 @@ impl App {
                     img,
                     egui::TextureOptions::NEAREST,
                 );
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("?")
-                    .to_owned();
+                let name = samples::file_name(&path);
                 let format = path
                     .extension()
                     .and_then(|s| s.to_str())
@@ -610,14 +606,13 @@ impl App {
                 self.loaded = Some(Loaded {
                     linear,
                     nearest,
-                    raw,
+                    dims: raw,
                     name,
                     format,
                 });
                 self.edits = Edits::default();
                 self.undo.clear();
-                self.fit_mode = true;
-                self.zoom = 1.0;
+                // Keep the fit/actual mode across images (consensus #14); only re-centre.
                 self.pan = Vec2::ZERO;
                 self.crop_mode = false;
                 self.crop_draft = NormRect::FULL;
@@ -628,11 +623,7 @@ impl App {
                 }
             }
             Err(e) => {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("?")
-                    .to_owned();
+                let name = samples::file_name(&path);
                 self.error = Some(format!("{name}：{e}"));
             }
         }
@@ -646,8 +637,8 @@ impl App {
             Cmd::Open => self.spawn_open_dialog(),
             Cmd::Prev => self.step(ctx, -1),
             Cmd::Next => self.step(ctx, 1),
-            Cmd::ZoomIn => canvas::zoom_by(self, ctx, 1.25),
-            Cmd::ZoomOut => canvas::zoom_by(self, ctx, 0.8),
+            Cmd::ZoomIn => canvas::zoom_by(self, 1.25),
+            Cmd::ZoomOut => canvas::zoom_by(self, 0.8),
             Cmd::Fit => {
                 self.fit_mode = true;
             }
@@ -990,7 +981,7 @@ impl eframe::App for App {
                 let path2 = path.clone();
                 let ctx2 = ctx.clone();
                 ctx.request_screenshot(move |image| {
-                    let [w, h] = image.size();
+                    let [w, h] = image.resolution();
                     let buf = image.as_raw().to_vec();
                     let _ = image::save_buffer(
                         &path2,

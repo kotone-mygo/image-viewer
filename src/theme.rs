@@ -11,6 +11,11 @@ pub(crate) const TEXT: Color32 = Color32::from_rgb(0xd8, 0xd8, 0xd8);
 pub(crate) const MUTED: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x93);
 pub(crate) const CHECK_A: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1b);
 pub(crate) const CHECK_B: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+pub(crate) const CARD_BG: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+pub(crate) const CARD_HOVER: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
+pub(crate) const CHROME_BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x12);
+pub(crate) const ERROR_BG: Color32 = Color32::from_rgb(0x3a, 0x1c, 0x1c);
+pub(crate) const TOAST_BG: Color32 = Color32::from_rgb(0x14, 0x22, 0x30);
 pub(crate) const DANGER: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x5c);
 pub(crate) const WARN: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x40);
 

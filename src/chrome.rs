@@ -150,7 +150,7 @@ impl App {
             ),
         ];
         for (i, (align, off, cmds)) in groups.into_iter().enumerate() {
-            egui::Area::new(egui::Id::new(("float-toolbar", i)))
+            egui::Area::new(egui::Id::unique(("float-toolbar", i)))
                 .anchor(align, off)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
@@ -245,7 +245,7 @@ impl App {
     }
 
     pub(crate) fn floating_crop_bar(&mut self, ctx: &egui::Context) {
-        egui::Area::new(egui::Id::new("float-cropbar"))
+        egui::Area::new(egui::Id::unique("float-cropbar"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 10.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -274,12 +274,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let width = ui.available_width().max(60.0);
-                for i in 0..self.entries.len() {
-                    if self.list_card(ui, i, width) {
-                        let ctx = ui.ctx().clone();
-                        self.select(&ctx, i);
-                    }
-                }
+                self.list_items(ui, width);
             });
     }
 
@@ -289,18 +284,13 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let w = self.density.px() + 16.0;
-                    for i in 0..self.entries.len() {
-                        if self.list_card(ui, i, w) {
-                            let ctx = ui.ctx().clone();
-                            self.select(&ctx, i);
-                        }
-                    }
+                    self.list_items(ui, w);
                 });
             });
     }
 
     pub(crate) fn drawer(&mut self, ctx: &egui::Context) {
-        egui::Area::new(egui::Id::new("drawer"))
+        egui::Area::new(egui::Id::unique("drawer"))
             .anchor(egui::Align2::LEFT_CENTER, egui::vec2(8.0, 0.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -338,6 +328,15 @@ impl App {
             });
     }
 
+    fn list_items(&mut self, ui: &mut egui::Ui, width: f32) {
+        for i in 0..self.entries.len() {
+            if self.list_card(ui, i, width) {
+                let ctx = ui.ctx().clone();
+                self.select(&ctx, i);
+            }
+        }
+    }
+
     fn list_card(&mut self, ui: &mut egui::Ui, i: usize, width: f32) -> bool {
         let thumb = self.density.px();
         let (rect, resp) =
@@ -349,7 +348,7 @@ impl App {
         let bg = if selected {
             theme::ACCENT.gamma_multiply(0.22)
         } else if hovered {
-            Color32::from_rgb(0x2a, 0x2a, 0x2a)
+            theme::CARD_HOVER
         } else {
             Color32::TRANSPARENT
         };
@@ -378,7 +377,7 @@ impl App {
                 );
             }
             None => {
-                painter.rect_filled(box_rect, 3.0, Color32::from_rgb(0x24, 0x24, 0x24));
+                painter.rect_filled(box_rect, 3.0, theme::CARD_BG);
             }
         }
 
@@ -434,7 +433,7 @@ impl App {
         let mut full_name = String::new();
         if let Some(l) = &self.loaded {
             full_name = l.name.clone();
-            let (w, h) = self.disp_px().unwrap_or((l.raw[0], l.raw[1]));
+            let (w, h) = self.disp_px().unwrap_or((l.dims[0], l.dims[1]));
             let right = format!("{}×{}   {:.0}%   {}", w, h, self.zoom * 100.0, l.format);
             let right_w = painter
                 .layout_no_wrap(right.clone(), font.clone(), Color32::WHITE)
@@ -473,7 +472,7 @@ impl App {
                 );
             }
         }
-        let resp = ui.interact(rect, ui.id().with("statusbar"), egui::Sense::hover());
+        let resp = ui.interact(rect, ui.scope_id().with("statusbar"), egui::Sense::hover());
         if !full_name.is_empty() {
             resp.on_hover_text(full_name);
         }
@@ -528,12 +527,12 @@ impl App {
         let Some(msg) = self.error.clone() else {
             return;
         };
-        egui::Area::new(egui::Id::new("error-banner"))
+        egui::Area::new(egui::Id::unique("error-banner"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 48.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .fill(Color32::from_rgb(0x3a, 0x1c, 0x1c))
+                    .fill(theme::ERROR_BG)
                     .stroke(egui::Stroke::new(1.0, theme::DANGER))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -557,12 +556,12 @@ impl App {
             return;
         }
         let text = text.clone();
-        egui::Area::new(egui::Id::new("toast"))
+        egui::Area::new(egui::Id::unique("toast"))
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -36.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .fill(Color32::from_rgb(0x14, 0x22, 0x30))
+                    .fill(theme::TOAST_BG)
                     .stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)))
                     .show(ui, |ui| {
                         ui.label(egui::RichText::new(text).small());
@@ -578,13 +577,13 @@ impl App {
             return;
         }
         if self.switcher_collapsed {
-            egui::Area::new(egui::Id::new("switcher-min"))
+            egui::Area::new(egui::Id::unique("switcher-min"))
                 .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 58.0))
                 .order(egui::Order::Foreground)
                 .movable(true)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style())
-                        .fill(Color32::from_rgb(0x10, 0x10, 0x12))
+                        .fill(theme::CHROME_BG)
                         .stroke(egui::Stroke::new(1.0, theme::ACCENT))
                         .show(ui, |ui| {
                             if ui.small_button("原型 ▸").clicked() {
@@ -594,13 +593,13 @@ impl App {
                 });
             return;
         }
-        egui::Area::new(egui::Id::new("switcher"))
+        egui::Area::new(egui::Id::unique("switcher"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 58.0))
             .order(egui::Order::Foreground)
             .movable(true)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .fill(Color32::from_rgb(0x10, 0x10, 0x12))
+                    .fill(theme::CHROME_BG)
                     .stroke(egui::Stroke::new(1.0, theme::ACCENT))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
