@@ -2,7 +2,7 @@ use crate::{theme, App, CropRatio, NormRect};
 use eframe::egui;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-pub(crate) const MIN_ZOOM: f32 = 0.02;
+pub(crate) const MIN_ZOOM: f32 = 0.05;
 pub(crate) const MAX_ZOOM: f32 = 16.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
