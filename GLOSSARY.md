@@ -26,6 +26,10 @@ _Avoid_: rotation, angle, transform
 多頁文件中的一格；由 **ImageSource** 依請求尺寸 render 出來，而不是隨時間播放。
 _Avoid_: sheet, slide
 
+**Animation**:
+多格 **Frame** 的 **ImageSource**；由 UI 依各格延遲推進，可播放與暫停。與 **Playback** 不同：沒有音訊、沒有 seek。
+_Avoid_: playback, animated video, player
+
 **Playback**:
 影片的播放工作階段（play／pause／seek／volume）；不是 **ImageSource**，因為它有自己的時鐘與音訊。
 _Avoid_: video source, player
