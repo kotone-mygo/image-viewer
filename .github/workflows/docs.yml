@@ -9,8 +9,14 @@ jobs:
   check-docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # Branch-path checks read prototype/* and research/* refs.
-          fetch-depth: 0
-      - run: python3 scripts/check-docs.py
+      # This repo uses the sha256 object format. actions/checkout initialises a
+      # sha1 repository and the job dies with "mismatched algorithms: client
+      # sha1; server sha256", so clone directly. The extra fetch brings in the
+      # branch heads that the branch-path check reads.
+      - name: Clone
+        run: |
+          git clone --depth 1 --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
+            "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --depth 1 origin '+refs/heads/*:refs/remotes/origin/*'
+      - name: Check docs
+        run: python3 scripts/check-docs.py

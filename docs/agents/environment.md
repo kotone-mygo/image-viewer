@@ -32,6 +32,10 @@ Each bash call gets its own `/tmp`, and the file tools (`read`/`write`/`edit`) s
 
 `rustc --version` is the truth. A dependency's `rust-version` belongs to that dependency, not to this project: do not copy one into the spec or a manifest.
 
+## CI cannot use actions/checkout
+
+The repository uses the sha256 object format (`git rev-parse --show-object-format`). `actions/checkout` initialises a sha1 repository and the job dies with `mismatched algorithms: client sha1; server sha256`, so `.github/workflows/docs.yml` clones with plain `git clone` and then fetches all branch heads for the branch-path check.
+
 ## Seeing the window
 
 The agent cannot see the WSLg window, so the app has to photograph itself. eframe exposes `egui::Context::request_screenshot`; save a PNG under `.worktrees/_scratch/shots/` and read it with `read_image`. Capture one region at a time at the size you need; each full-window image is expensive to read.
