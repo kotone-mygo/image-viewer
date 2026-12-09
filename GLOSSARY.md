@@ -66,11 +66,29 @@ _Avoid_: thumbnail worker
 每換一張圖就遞增的取消記號；worker 在檢查點比對它，過期的工作丟棄結果。
 _Avoid_: epoch, cache version
 
+## 會期
+
+**Session**:
+從啟動到關閉的期間；**Edit history**、**Undo** 與 **Selection** 都不跨 **Session**。
+_Avoid_: run, instance, 工作階段
+
 ## 顯示
 
 **Renderer**:
 把 **Level**／**Tile** 變成 texture 並畫到畫面的那層；唯一碰 egui 與 wgpu 的地方。
 _Avoid_: backend, view
+
+**Fit**:
+把整張影像縮到視窗內的顯示模式；視窗大小改變時重算。
+_Avoid_: fit-to-window, 縮放至視窗, 適應螢幕
+
+**Actual Size**:
+1 影像像素對 1 裝置像素的顯示模式，介面標示「100%」。
+_Avoid_: 原始大小, 1:1
+
+**Thumbnail**:
+目錄清單用的縮圖，由 **Thumbnail lane** 產生。
+_Avoid_: preview, icon
 
 ## 編輯
 
