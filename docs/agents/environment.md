@@ -4,7 +4,7 @@ This repo runs on one machine, and several of its constraints are invisible unti
 
 ## Only WSLg, no desktop
 
-WSL2 with WSLg: windows come from the WSLg Wayland/X11 sockets (`DISPLAY=:0`, `WAYLAND_DISPLAY=wayland-0`). There is no file manager, no desktop drag-and-drop and no native X11 session. Acceptance items that need those ("open from the file manager", "drag a file onto the window", "native X11") cannot be verified here; keep them in the spec's unverified list and out of the release gate.
+WSL2 with WSLg: windows are WSLg surfaces served through its Wayland and X11 sockets, not a desktop session. There is no file manager and no `xdg-open`, and the Wayland path cannot receive drag-and-drop (ADR-0004). Acceptance items that need a file manager or a native X11 session cannot be verified end-to-end here; keep them in the spec's unverified list and out of the release gate.
 
 ## No GPU
 
