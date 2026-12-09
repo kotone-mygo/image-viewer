@@ -141,11 +141,6 @@ impl Format {
         }
     }
 
-    /// Formats that are an `ImageSource` in v1 and can be edited / saved.
-    pub fn is_editable_source(self) -> bool {
-        self.is_v1()
-    }
-
     /// Default output extension when the user does not type one (spec §6.5.4).
     pub fn default_save_extension(self) -> &'static str {
         match self {
@@ -575,6 +570,13 @@ pub enum Event {
         gen: Generation,
         index: u32,
         pixels: Arc<Vec<u8>>,
+    },
+    /// Idle prefetch of a neighbour's fit level (spec §3.3); not the current image.
+    PreloadReady {
+        gen: Generation,
+        path: PathBuf,
+        pixels: Arc<Vec<u8>>,
+        size: Size,
     },
     ThumbReady {
         gen: Generation,

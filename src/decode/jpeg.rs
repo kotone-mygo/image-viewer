@@ -95,13 +95,21 @@ pub fn decode(path: &Path, max_dimension: Option<u32>) -> Result<(Vec<u8>, Size)
             .ok_or_else(|| corrupt("JPEG header missing"))?;
         (info.width, info.height)
     };
+    let info = decoder
+        .info()
+        .ok_or_else(|| corrupt("JPEG header missing"))?;
+    // The 375 MP gate runs on the *stored* dimensions before decode so an
+    // oversized JPEG never allocates its full scan (spec §3.8 invariant 13).
+    super::check_size(
+        Size::new(u32::from(info.width), u32::from(info.height)),
+        Format::Jpeg,
+    )?;
     let data = decoder.decode().map_err(|e| map_error(path, e))?;
     let format = decoder
         .info()
         .ok_or_else(|| corrupt("JPEG header missing"))?
         .pixel_format;
     let size = Size::new(u32::from(width), u32::from(height));
-    super::check_size(size, Format::Jpeg)?;
     let rgba = to_rgba(&data, format, size)?;
     Ok((rgba, size))
 }

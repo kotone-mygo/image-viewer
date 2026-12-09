@@ -44,7 +44,7 @@ cargo xtask gen-fixtures [DIR] [--all]   # 產生測試影像（--all 含 100 MP
 cargo xtask bench                        # release；輸出 markdown
 ```
 
-測試不需要網路或桌面；GUI 的 smoke test 可在 WSLg 以 `IMAGE_VIEWER_SHOT=<png>` 讓 app 自己截圖（開發用環境變數，不是 CLI 契約）。
+測試不需要網路或桌面；GUI 的 smoke test 在驗證期間用暫時的 app 自截圖 hook 完成，該 hook 不在最終 build，也不是 CLI／環境變數契約。
 
 ## 已知限制
 

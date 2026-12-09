@@ -296,6 +296,30 @@ fn save_png_writes_exif_and_icc_chunks() {
 }
 
 #[test]
+fn prefetch_decodes_a_neighbour_fit_texture() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(paths_for(dir.path()));
+    let a = dir.path().join("a.png");
+    let b = dir.path().join("b.png");
+    write_pixels(&a);
+    write_pixels(&b);
+    let (gen, _) = open(&engine, &a);
+    assert!(engine.try_prefetch(gen, b, Size::new(8, 8)));
+    let event = wait_for(
+        &engine,
+        |e| matches!(e, Event::PreloadReady { .. }),
+        "PreloadReady",
+    );
+    match event {
+        Event::PreloadReady { size, pixels, .. } => {
+            assert_eq!(size, Size::new(8, 4));
+            assert_eq!(pixels.len(), 8 * 4 * 4);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
 fn thumbnail_lane_writes_and_reads_cache() {
     let dir = tempfile::tempdir().unwrap();
     let paths = paths_for(dir.path());
@@ -351,6 +375,15 @@ fn thumbnail_lane_writes_and_reads_cache() {
         "ThumbReady",
     );
     assert!(matches!(event, Event::ThumbReady { .. }));
+}
+
+#[test]
+fn open_dir_returns_a_forwarding_scan_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(paths_for(dir.path()));
+    let first = engine.open_dir(dir.path().to_path_buf());
+    let second = engine.open_dir(dir.path().to_path_buf());
+    assert!(second > first);
 }
 
 #[test]

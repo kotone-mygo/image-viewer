@@ -523,6 +523,7 @@ fn bench() -> DynResult {
     }
     println!("\n| case | pixels | fit ms | tile ms | thumb ms |");
     println!("| --- | --- | --- | --- | --- |");
+    let mut pan_level0: Option<std::sync::Arc<render::Level>> = None;
     for (label, width, height) in [
         ("8 MP", 3266u32, 2449u32),
         ("24 MP", 6000, 4000),
@@ -531,6 +532,9 @@ fn bench() -> DynResult {
         let pixels = gradient(width, height);
         let size = Size::new(width, height);
         let level0 = std::sync::Arc::new(render::Level::new(0, size, std::sync::Arc::new(pixels)));
+        if label == "100 MP" {
+            pan_level0 = Some(level0.clone());
+        }
         let target = render::select_level(size, Size::new(1920, 1080), render::max_level(size));
         let start = Instant::now();
         let mut pyramid = render::Pyramid::new(level0.clone(), render::DECODED_BUDGET);
@@ -567,6 +571,56 @@ fn bench() -> DynResult {
             thumb_ms
         );
     }
+    if let Some(level0) = pan_level0 {
+        let size = level0.size;
+        let viewport = Size::new(1920, 1080);
+        let frames = 30u32;
+        let mut max_upload = 0usize;
+        let mut tile_count = 0usize;
+        let start = Instant::now();
+        for i in 0..frames {
+            let max_x = size.w.saturating_sub(viewport.w);
+            let max_y = size.h.saturating_sub(viewport.h);
+            let x = (i * 37) % max_x.max(1);
+            let y = (i * 53) % max_y.max(1);
+            let rect =
+                image_viewer::core::Rect::new(x, y, viewport.w.min(size.w), viewport.h.min(size.h));
+            let keys = render::visible_tile_keys(size, 0, rect);
+            tile_count = tile_count.max(keys.len());
+            for key in keys {
+                let (pixels, _) = render::tile_pixels(&level0, size, Affine::IDENTITY, key, true);
+                max_upload = max_upload.max(pixels.len());
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        println!("\n### Actual Size pan (100 MP, 1920x1080, 30 frames)");
+        println!(
+            "- {:.1} fps CPU render; {:.2} ms/frame; {} tile(s)/frame; max single tile {:.2} MB",
+            frames as f64 / elapsed,
+            elapsed * 1000.0 / frames as f64,
+            tile_count,
+            max_upload as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    let anim_size = Size::new(512, 512);
+    let anim_level = std::sync::Arc::new(render::Level::new(
+        0,
+        anim_size,
+        std::sync::Arc::new(gradient(anim_size.w, anim_size.h)),
+    ));
+    let anim_frames = 60u32;
+    let start = Instant::now();
+    for _ in 0..anim_frames {
+        render::fit_pixels(&anim_level, anim_size, Affine::IDENTITY, anim_size).expect("frame");
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    println!("\n### Animation (512x512 fit, 60 frames)");
+    println!(
+        "- {:.2} ms/frame CPU render (~{:.0} fps); UI clock pacing is not measured here",
+        elapsed * 1000.0 / anim_frames as f64,
+        anim_frames as f64 / elapsed
+    );
     println!("\n> WSLg/software rasterizer numbers are a regression baseline, not a release gate (§4.5).");
     Ok(())
 }

@@ -79,6 +79,13 @@ enum Dialog {
     Save(Receiver<Option<PathBuf>>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogKind {
+    Open,
+    Folder,
+    Save,
+}
+
 #[derive(Clone)]
 enum Modal {
     Settings,
@@ -225,6 +232,8 @@ pub struct ViewerApp {
     selected: Option<PathBuf>,
     open_first_after_scan: bool,
     failed_entries: HashSet<PathBuf>,
+    scan_seen: HashSet<PathBuf>,
+    scan_started: bool,
     thumb_cache_warned: bool,
     last_focused: bool,
     rescan_at: Option<Instant>,
@@ -239,6 +248,10 @@ pub struct ViewerApp {
     saved_path: Option<PathBuf>,
     saving_target: Option<PathBuf>,
 
+    previews: HashMap<PathBuf, (egui::TextureHandle, Size)>,
+    preview_viewport: Size,
+    prefetch_requested: HashSet<PathBuf>,
+    last_activity: Instant,
     banner: Option<Banner>,
     status: Option<StatusMsg>,
     loading_since: Option<Instant>,
@@ -251,7 +264,6 @@ pub struct ViewerApp {
     playing: bool,
     anim_index: u32,
     anim_next: Option<Instant>,
-    anim_epoch: Instant,
     anim_requested: bool,
     anim_request_at: Instant,
 
@@ -260,13 +272,8 @@ pub struct ViewerApp {
     title: String,
     canvas_rect: ERect,
     toolbar_height: f32,
-    frames: u64,
     log_path: PathBuf,
     cache_path: PathBuf,
-    start_crop: bool,
-    debug_crop: Option<Rect>,
-    debug_apply_crop: bool,
-    debug_save_to: Option<PathBuf>,
 }
 
 impl ViewerApp {
@@ -288,7 +295,7 @@ impl ViewerApp {
             let info = state_wgpu.adapter.get_info();
             tracing::info!(
                 adapter = %info.name,
-                backend = ?info.backend,
+                wgpu_backend = ?info.backend,
                 texture_limit = max_texture,
                 "wgpu adapter"
             );
@@ -325,6 +332,8 @@ impl ViewerApp {
             selected: None,
             open_first_after_scan: false,
             failed_entries: HashSet::new(),
+            scan_seen: HashSet::new(),
+            scan_started: false,
             thumb_cache_warned: false,
             last_focused: false,
             rescan_at: None,
@@ -337,6 +346,10 @@ impl ViewerApp {
             reopening_save: None,
             saved_path: None,
             saving_target: None,
+            previews: HashMap::new(),
+            preview_viewport: Size::default(),
+            prefetch_requested: HashSet::new(),
+            last_activity: Instant::now(),
             banner: None,
             status: None,
             loading_since: None,
@@ -348,7 +361,6 @@ impl ViewerApp {
             playing: false,
             anim_index: 0,
             anim_next: None,
-            anim_epoch: Instant::now(),
             anim_requested: false,
             anim_request_at: Instant::now(),
             wayland,
@@ -356,26 +368,14 @@ impl ViewerApp {
             title: String::new(),
             canvas_rect: ERect::NOTHING,
             toolbar_height: 36.0,
-            frames: 0,
             log_path,
             cache_path,
-            start_crop: std::env::var("IMAGE_VIEWER_START_VIEW").as_deref() == Ok("crop"),
-            debug_crop: debug_rect(),
-            debug_apply_crop: std::env::var("IMAGE_VIEWER_APPLY_CROP").as_deref() == Ok("1"),
-            debug_save_to: std::env::var_os("IMAGE_VIEWER_SAVE_TO").map(PathBuf::from),
         };
         app.applied_font = app.config.ui.font_size;
         app.engine.set_show_hidden(app.config.ui.show_hidden);
         {
             let ctx = cc.egui_ctx.clone();
             app.engine.set_wake(move || ctx.request_repaint());
-        }
-        match std::env::var("IMAGE_VIEWER_START_VIEW").as_deref() {
-            Ok("actual") => app.zoom = Zoom::Custom(1.0),
-            Ok("zoom2") => app.zoom = Zoom::Custom(2.0),
-            Ok("settings") => app.modal = Some(Modal::Settings),
-            Ok("help") => app.modal = Some(Modal::Help),
-            _ => {}
         }
         if let Some(path) = initial {
             app.selected = Some(path.clone());
@@ -477,7 +477,7 @@ impl ViewerApp {
                         continue;
                     }
                     let path = self.pending_source.take().or_else(|| self.selected.clone());
-                    self.apply_opened(path, meta, now);
+                    self.apply_opened(ctx, path, meta, now);
                 }
                 Event::DisplayReady { gen, pixels, size } => {
                     if gen != self.gen {
@@ -494,7 +494,9 @@ impl ViewerApp {
                     if gen != self.gen {
                         continue;
                     }
-                    let (w, h) = tile_pixel_size(self.display_size().unwrap_or_default(), key);
+                    let tile_size =
+                        render::tile_pixel_size(self.display_size().unwrap_or_default(), key);
+                    let (w, h) = (tile_size.w, tile_size.h);
                     if let Some(tex) = upload(
                         ctx,
                         &format!("tile-{}-{}-{}", key.level, key.x, key.y),
@@ -509,6 +511,28 @@ impl ViewerApp {
                             drop(old);
                         }
                         self.tile_order.push_back(key);
+                    }
+                }
+                Event::PreloadReady {
+                    gen,
+                    path,
+                    pixels,
+                    size,
+                } => {
+                    if gen != self.gen {
+                        continue;
+                    }
+                    if let Some(tex) = upload(
+                        ctx,
+                        &format!("preload-{}", path.display()),
+                        &pixels,
+                        size,
+                        true,
+                    ) {
+                        if self.previews.len() >= 2 {
+                            self.previews.clear();
+                        }
+                        self.previews.insert(path, (tex, size));
                     }
                 }
                 Event::FrameReady { gen, index, pixels } => {
@@ -573,9 +597,14 @@ impl ViewerApp {
                 }
                 Event::DirScanned { entries, .. } => {
                     if entries.is_empty() {
-                        self.preserve_thumbnails();
-                        self.entries.clear();
+                        // Start of a scan; keep the old list until results
+                        // arrive and prune unseen paths at DirScanFinished.
+                        self.scan_seen.clear();
+                        self.scan_started = true;
                     } else {
+                        for entry in &entries {
+                            self.scan_seen.insert(entry.path.clone());
+                        }
                         self.extend_entries(entries);
                     }
                 }
@@ -619,13 +648,23 @@ impl ViewerApp {
         }
     }
 
-    fn apply_opened(&mut self, path: Option<PathBuf>, meta: SourceMeta, now: Instant) {
+    fn apply_opened(
+        &mut self,
+        ctx: &egui::Context,
+        path: Option<PathBuf>,
+        meta: SourceMeta,
+        now: Instant,
+    ) {
+        let preview = path
+            .as_ref()
+            .and_then(|path| self.preview_for(path, &meta, ctx));
+        if preview.is_some() {
+            if let Some(path) = &path {
+                self.previews.remove(path);
+            }
+        }
         self.meta = Some(meta.clone());
         self.source = path.clone();
-        self.display_tex = None;
-        self.display_tex_size = Size::default();
-        self.display_tex_sig = None;
-        self.pending_fit = None;
         self.tiles.clear();
         self.tile_bytes = 0;
         self.tile_order.clear();
@@ -636,13 +675,26 @@ impl ViewerApp {
         self.banner = None;
         self.failed_entries
             .remove(&path.clone().unwrap_or_default());
-        self.loading_since = Some(now);
         self.last_sig = None;
         self.saved_path = None;
         self.saving_target = None;
+        self.prefetch_requested.clear();
+        if let Some((tex, size, sig)) = preview {
+            self.display_tex = Some(tex);
+            self.display_tex_size = size;
+            self.display_tex_sig = Some(sig.clone());
+            self.last_sig = Some(sig);
+            self.pending_fit = None;
+            self.loading_since = None;
+        } else {
+            self.loading_since = Some(now);
+            self.display_tex = None;
+            self.display_tex_size = Size::default();
+            self.display_tex_sig = None;
+            self.pending_fit = None;
+        }
         self.playing = meta.capabilities.animation && meta.frame_count > 1;
         self.anim_index = 0;
-        self.anim_epoch = now;
         self.anim_requested = false;
         self.anim_next = self.playing.then(|| now + self.frame_delay(0));
         if let Some(path) = &path {
@@ -655,23 +707,6 @@ impl ViewerApp {
             self.dir = path.parent().map(|p| p.to_path_buf());
             self.selected = Some(path.clone());
             self.save_state();
-        }
-        if self.start_crop || self.debug_crop.is_some() {
-            self.start_crop = false;
-            self.enter_crop();
-            let display = self.display_size().unwrap_or_default();
-            if let (Some(rect), Some(crop)) = (self.debug_crop, self.crop.as_mut()) {
-                crop.rect = Some(rect.clamped_to(display));
-            }
-            if self.debug_apply_crop && self.crop.is_some() {
-                self.apply_crop();
-            }
-            if let Some(target) = self.debug_save_to.take() {
-                if !self.history.is_empty() {
-                    let encode = EncodeOptions::from_path(&target).unwrap_or(EncodeOptions::Png);
-                    self.start_saving(target, encode);
-                }
-            }
         }
         if let Some(meta) = &self.meta {
             tracing::debug!("opened {:#?} {}x{}", meta.format, meta.size.w, meta.size.h);
@@ -686,7 +721,7 @@ impl ViewerApp {
                 .saving_target
                 .take()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| "檔案".to_owned());
+                .unwrap_or_else(|| strings::FILE_FALLBACK.to_owned());
             let (first, second) = strings::save_banner(&name, &error);
             self.banner = Some(Banner { first, second });
             self.set_status(strings::SAVE_FAILED.to_owned(), true, now);
@@ -702,8 +737,8 @@ impl ViewerApp {
             let current_dir_failed = self.dir.as_ref() == Some(path);
             if path.is_dir() || current_dir_failed {
                 self.banner = Some(Banner {
-                    first: format!("無法讀取目錄 {}", path.display()),
-                    second: Some("請確認目錄存在與權限。".to_owned()),
+                    first: strings::dir_unreadable(path),
+                    second: Some(strings::dir_permission_hint()),
                 });
                 self.set_status(strings::DIR_UNREADABLE.to_owned(), true, now);
                 return;
@@ -725,7 +760,7 @@ impl ViewerApp {
             .or(self.source.as_ref())
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "檔案".to_owned());
+            .unwrap_or_else(|| strings::FILE_FALLBACK.to_owned());
         if opening || self.meta.is_none() {
             self.open_failed(&name, &error, now);
         } else {
@@ -836,6 +871,7 @@ impl ViewerApp {
         self.gen = self.engine.open(path.clone());
         self.loading_since = Some(Instant::now());
         self.failed_entries.remove(&path);
+        self.prefetch_requested.clear();
         if let Some(dir) = dir {
             self.dir = Some(dir.clone());
             self.engine.open_dir(dir.clone());
@@ -850,6 +886,10 @@ impl ViewerApp {
         self.selected = None;
         self.open_first_after_scan = true;
         self.entries.clear();
+        self.scan_seen.clear();
+        self.scan_started = false;
+        self.previews.clear();
+        self.prefetch_requested.clear();
         self.engine.open_dir(path);
         self.save_state();
     }
@@ -858,11 +898,6 @@ impl ViewerApp {
         if let Some(dir) = self.dir.clone() {
             self.engine.open_dir(dir);
         }
-    }
-
-    fn preserve_thumbnails(&mut self) {
-        // The next scan replaces entries; keeping textures avoids a flash.
-        self.entries.retain(|e| e.thumb.is_some());
     }
 
     fn extend_entries(&mut self, incoming: Vec<crate::core::DirEntry>) {
@@ -890,6 +925,11 @@ impl ViewerApp {
     }
 
     fn after_scan(&mut self) {
+        if self.scan_started {
+            self.scan_started = false;
+            let seen = std::mem::take(&mut self.scan_seen);
+            self.entries.retain(|entry| seen.contains(&entry.path));
+        }
         if self.open_first_after_scan {
             self.open_first_after_scan = false;
             if self.meta.is_none() {
@@ -1072,8 +1112,9 @@ impl ViewerApp {
             ((display.w as f32 * zoom).round() as u32).max(1),
             ((display.h as f32 * zoom).round() as u32).max(1),
         );
-        let fits_texture =
-            target.w as usize <= self.max_texture && target.h as usize <= self.max_texture;
+        let fits_texture = target.w as usize <= self.max_texture
+            && target.h as usize <= self.max_texture
+            && target.area() as usize * 4 <= render::UPLOAD_BUDGET;
         if self.zoom == Zoom::Fit && fits_texture {
             self.tile_level = None;
             let level = render::select_level(display, target, render::max_level(display));
@@ -1096,9 +1137,11 @@ impl ViewerApp {
         // Tile path.
         let image_rect = Self::image_screen_rect(display, zoom, rect, ppp, self.pan);
         let visible = self.visible_display_rect(display, image_rect, rect);
+        // A level texel must never exceed one screen pixel: at Actual Size the
+        // target is the full displayed image size, not the viewport (spec §3.4).
         let target_px = Size::new(
-            (rect.width() * ppp).round().max(1.0) as u32,
-            (rect.height() * ppp).round().max(1.0) as u32,
+            (display.w as f32 * zoom).round().max(1.0) as u32,
+            (display.h as f32 * zoom).round().max(1.0) as u32,
         );
         let level = render::select_level(display, target_px, render::max_level(display));
         let sig = ViewSig::Tiles {
@@ -1334,7 +1377,6 @@ impl ViewerApp {
             Command::PlayPause => {
                 self.playing = !self.playing;
                 if self.playing {
-                    self.anim_epoch = Instant::now();
                     self.anim_next = Some(Instant::now() + self.frame_delay(self.anim_index));
                 } else {
                     self.anim_next = None;
@@ -1474,7 +1516,7 @@ impl ViewerApp {
             let result = rfd::FileDialog::new()
                 .set_directory(dir)
                 .add_filter(
-                    "影像",
+                    strings::IMAGE_FILTER,
                     &[
                         "jpg", "jpeg", "png", "apng", "webp", "gif", "bmp", "tif", "tiff", "ico",
                         "qoi", "jxl", "avif", "heic", "pdf", "psd", "svg", "mp4",
@@ -1504,18 +1546,17 @@ impl ViewerApp {
             return;
         };
         let (rx, kind) = match &dialog {
-            Dialog::Open(rx) => (rx, 0),
-            Dialog::Folder(rx) => (rx, 1),
-            Dialog::Save(rx) => (rx, 2),
+            Dialog::Open(rx) => (rx, DialogKind::Open),
+            Dialog::Folder(rx) => (rx, DialogKind::Folder),
+            Dialog::Save(rx) => (rx, DialogKind::Save),
         };
         match rx.try_recv() {
-            Ok(result) => match (kind, result) {
-                (0, Some(path)) => self.load_selected(path),
-                (1, Some(path)) => self.begin_dir(path),
-                (2, Some(path)) => self.handle_save_choice(ctx, path),
-                (_, None) => self.cancelled_dialog(kind),
-                _ => {}
+            Ok(Some(path)) => match kind {
+                DialogKind::Open => self.load_selected(path),
+                DialogKind::Folder => self.begin_dir(path),
+                DialogKind::Save => self.handle_save_choice(ctx, path),
             },
+            Ok(None) => self.cancelled_dialog(kind),
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 self.dialog = Some(dialog);
             }
@@ -1525,8 +1566,8 @@ impl ViewerApp {
         }
     }
 
-    fn cancelled_dialog(&mut self, kind: usize) {
-        if kind == 2 && self.pending_action.is_some() {
+    fn cancelled_dialog(&mut self, kind: DialogKind) {
+        if kind == DialogKind::Save && self.pending_action.is_some() {
             let action = self.pending_action.take().unwrap_or(PendingAction::Close);
             self.modal = Some(Modal::ConfirmUnsaved(action));
         }
@@ -1605,7 +1646,7 @@ impl ViewerApp {
         });
         let Some(encode) = encode else {
             self.set_status(
-                "無法另存：請使用 .jpg 或 .png 副檔名".to_owned(),
+                strings::SAVE_EXTENSION_ERROR.to_owned(),
                 true,
                 Instant::now(),
             );
@@ -1735,10 +1776,14 @@ impl ViewerApp {
                                 Command::Settings,
                             ] {
                                 let enabled = cmd.enabled(ctxb);
-                                let label = format!("{}  {}", cmd.full_label(), cmd.shortcut());
+                                let label = format!(
+                                    "{}  {}",
+                                    strings::command_full(cmd),
+                                    strings::command_shortcut(cmd)
+                                );
                                 if ui
                                     .add_enabled(enabled, egui::Button::new(label).frame(false))
-                                    .on_disabled_hover_text(cmd.tooltip())
+                                    .on_disabled_hover_text(strings::command_tooltip(cmd))
                                     .clicked()
                                 {
                                     command = Some(cmd);
@@ -1769,6 +1814,8 @@ impl ViewerApp {
         let mut apply = false;
         let mut cancel = false;
         let mut changed = false;
+        let mut ratio_changed = false;
+        let previous = self.crop.as_ref().and_then(|state| state.rect);
         let state = self.crop.as_mut();
         egui::Panel::top("crop-bar")
             .exact_size(CROP_BAR_HEIGHT)
@@ -1782,7 +1829,7 @@ impl ViewerApp {
                     return;
                 };
                 ui.horizontal_centered(|ui| {
-                    ui.label("比例");
+                    ui.label(strings::RATIO);
                     egui::ComboBox::from_id_salt("crop-ratio")
                         .selected_text(state.ratio.label())
                         .show_ui(ui, |ui| {
@@ -1797,7 +1844,7 @@ impl ViewerApp {
                                     .selectable_value(&mut state.ratio, ratio, ratio.label())
                                     .changed()
                                 {
-                                    changed = true;
+                                    ratio_changed = true;
                                 }
                             }
                         });
@@ -1807,7 +1854,7 @@ impl ViewerApp {
                             .unwrap_or(Rect::new(0, 0, display.w.max(1), display.h.max(1)));
                     let has_selection = state.rect.is_some();
                     ui.add_enabled_ui(has_selection, |ui| {
-                        ui.label("X");
+                        ui.label(strings::CROP_X);
                         let mut x = rect.x as i32;
                         if ui
                             .add(egui::DragValue::new(&mut x).range(0..=display.w as i32))
@@ -1816,7 +1863,7 @@ impl ViewerApp {
                             rect.x = x.max(0) as u32;
                             changed = true;
                         }
-                        ui.label("Y");
+                        ui.label(strings::CROP_Y);
                         let mut y = rect.y as i32;
                         if ui
                             .add(egui::DragValue::new(&mut y).range(0..=display.h as i32))
@@ -1825,7 +1872,7 @@ impl ViewerApp {
                             rect.y = y.max(0) as u32;
                             changed = true;
                         }
-                        ui.label("W");
+                        ui.label(strings::CROP_W);
                         let mut w = rect.w as i32;
                         if ui
                             .add(egui::DragValue::new(&mut w).range(1..=display.w as i32))
@@ -1834,7 +1881,7 @@ impl ViewerApp {
                             rect.w = w.max(1) as u32;
                             changed = true;
                         }
-                        ui.label("H");
+                        ui.label(strings::CROP_H);
                         let mut h = rect.h as i32;
                         if ui
                             .add(egui::DragValue::new(&mut h).range(1..=display.h as i32))
@@ -1845,13 +1892,7 @@ impl ViewerApp {
                         }
                     });
                     if changed && has_selection {
-                        state.rect = Some(constrain_rect(
-                            rect,
-                            display,
-                            state.ratio,
-                            state.original,
-                            None,
-                        ));
+                        state.rect = Some(rect.clamped_to(display));
                     }
                     ui.add_space(8.0);
                     let can_apply = state.rect.is_some();
@@ -1868,10 +1909,32 @@ impl ViewerApp {
             });
         if changed {
             if let Some(state) = &mut self.crop {
-                if let Some(rect) = state.rect {
-                    if let Some(value) = state.ratio.value(state.original) {
-                        state.rect = Some(refit_ratio(rect, value, display, state.original));
+                if let Some(mut rect) = state.rect {
+                    if ratio_changed {
+                        let value = state
+                            .ratio
+                            .value(state.original)
+                            .unwrap_or_else(|| rect.w as f32 / rect.h.max(1) as f32);
+                        rect = refit_ratio(rect, value, display, state.original);
+                    } else if let Some(value) = state.ratio.value(state.original) {
+                        let prev = previous.unwrap_or(rect);
+                        let w_changed = rect.w != prev.w;
+                        let h_changed = rect.h != prev.h;
+                        if h_changed && !w_changed {
+                            rect.w = ((rect.h as f32) * value).round().max(1.0) as u32;
+                        } else if w_changed && !h_changed {
+                            rect.h = ((rect.w as f32) / value).round().max(1.0) as u32;
+                        }
+                        let max_w = display.w.saturating_sub(rect.x).max(1);
+                        let max_h = display.h.saturating_sub(rect.y).max(1);
+                        if rect.w > max_w || rect.h > max_h {
+                            let scale =
+                                (max_w as f32 / rect.w as f32).min(max_h as f32 / rect.h as f32);
+                            rect.w = ((rect.w as f32 * scale).round().max(1.0)) as u32;
+                            rect.h = ((rect.h as f32 * scale).round().max(1.0)) as u32;
+                        }
                     }
+                    state.rect = Some(rect.clamped_to(display));
                 }
             }
         }
@@ -2006,7 +2069,7 @@ impl ViewerApp {
         } else {
             self.toolbar_height
         };
-        egui::Window::new("目錄清單")
+        egui::Window::new(strings::DIRECTORY_LIST)
             .id(egui::Id::unique("drawer-window"))
             .collapsible(false)
             .resizable(false)
@@ -2150,6 +2213,7 @@ impl ViewerApp {
             .selected
             .as_ref()
             .is_some_and(|p| p == &self.entries[index].path);
+        let open_failed = self.failed_entries.contains(&self.entries[index].path);
         let horizontal = self.config.ui.list == ListPosition::Filmstrip;
         let width = if horizontal {
             density + 12.0
@@ -2217,7 +2281,7 @@ impl ViewerApp {
                 theme::MUTED,
             );
         }
-        if let ThumbState::Failed(reason) = &entry.state {
+        if open_failed || matches!(entry.state, ThumbState::Failed(_)) {
             painter.text(
                 thumb_rect.right_top() + Vec2::new(-2.0, 2.0),
                 Align2::RIGHT_TOP,
@@ -2225,7 +2289,6 @@ impl ViewerApp {
                 FontId::proportional(11.0),
                 theme::WARN,
             );
-            let _ = reason;
         }
         if horizontal {
             let bar = ERect::from_min_max(
@@ -2261,9 +2324,13 @@ impl ViewerApp {
         }
         let path = entry.path.clone();
         let format = entry.format;
-        let reason = match &entry.state {
-            ThumbState::Failed(reason) => Some(reason.clone()),
-            _ => None,
+        let reason = if open_failed {
+            Some("無法開啟".to_owned())
+        } else {
+            match &entry.state {
+                ThumbState::Failed(reason) => Some(reason.clone()),
+                _ => None,
+            }
         };
         let resp = resp.on_hover_ui(|ui| {
             ui.label(path.display().to_string());
@@ -2368,18 +2435,19 @@ impl ViewerApp {
             || self.tile_level.is_some();
         if use_tiles {
             let level = self.tile_level.unwrap_or_else(|| {
-                render::select_level(
-                    display,
-                    Size::new(canvas.width() as u32, canvas.height() as u32),
-                    render::max_level(display),
-                )
+                let target = Size::new(
+                    ((display.w as f32 * zoom).round() as u32).max(1),
+                    ((display.h as f32 * zoom).round() as u32).max(1),
+                );
+                render::select_level(display, target, render::max_level(display))
             });
             let visible = self.visible_display_rect(display, image_rect, canvas);
             let keys = render::visible_tile_keys(display, level, visible);
             let keep: HashSet<TileKey> = keys.iter().copied().collect();
             for key in &keys {
                 if let Some((tex, _)) = self.tiles.get(key) {
-                    let (x0, y0, x1, y1) = tile_full_rect(display, *key);
+                    let rect = render::tile_full_rect(display, *key);
+                    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
                     let rect = ERect::from_min_max(
                         egui::pos2(
                             image_rect.min.x + (x0 as f32 / display.w as f32) * image_rect.width(),
@@ -2414,11 +2482,15 @@ impl ViewerApp {
                 Color32::WHITE,
             );
         }
-        let _ = zoom;
     }
 
     fn evict_tiles(&mut self, keep: &HashSet<TileKey>) {
-        let fit_bytes = self.display_tex_size.area() as usize * 4;
+        let fit_bytes = self.display_tex_size.area() as usize * 4
+            + self
+                .previews
+                .values()
+                .map(|(_, size)| size.area() as usize * 4)
+                .sum::<usize>();
         while self.tile_bytes + fit_bytes > MAX_TILE_BYTES {
             let Some(key) = self.tile_order.pop_front() else {
                 break;
@@ -2798,22 +2870,22 @@ impl ViewerApp {
                             ui.label(strings::TOOLBAR_LABEL);
                             egui::ComboBox::from_id_salt("toolbar")
                                 .selected_text(match self.config.ui.toolbar {
-                                    Toolbar::Fixed => "固定頂列",
-                                    Toolbar::Compact => "精簡列＋更多",
+                                    Toolbar::Fixed => strings::TOOLBAR_FIXED,
+                                    Toolbar::Compact => strings::TOOLBAR_COMPACT,
                                 })
                                 .show_ui(ui, |ui| {
                                     changed |= ui
                                         .selectable_value(
                                             &mut self.config.ui.toolbar,
                                             Toolbar::Fixed,
-                                            "固定頂列",
+                                            strings::TOOLBAR_FIXED,
                                         )
                                         .changed();
                                     changed |= ui
                                         .selectable_value(
                                             &mut self.config.ui.toolbar,
                                             Toolbar::Compact,
-                                            "精簡列＋更多",
+                                            strings::TOOLBAR_COMPACT,
                                         )
                                         .changed();
                                 });
@@ -2821,30 +2893,30 @@ impl ViewerApp {
                             ui.label(strings::LIST_LABEL);
                             egui::ComboBox::from_id_salt("list")
                                 .selected_text(match self.config.ui.list {
-                                    ListPosition::Rail => "左欄",
-                                    ListPosition::Filmstrip => "底部膠卷",
-                                    ListPosition::Drawer => "抽屜",
+                                    ListPosition::Rail => strings::LIST_RAIL,
+                                    ListPosition::Filmstrip => strings::LIST_FILMSTRIP,
+                                    ListPosition::Drawer => strings::LIST_DRAWER,
                                 })
                                 .show_ui(ui, |ui| {
                                     changed |= ui
                                         .selectable_value(
                                             &mut self.config.ui.list,
                                             ListPosition::Rail,
-                                            "左欄",
+                                            strings::LIST_RAIL,
                                         )
                                         .changed();
                                     changed |= ui
                                         .selectable_value(
                                             &mut self.config.ui.list,
                                             ListPosition::Filmstrip,
-                                            "底部膠卷",
+                                            strings::LIST_FILMSTRIP,
                                         )
                                         .changed();
                                     changed |= ui
                                         .selectable_value(
                                             &mut self.config.ui.list,
                                             ListPosition::Drawer,
-                                            "抽屜",
+                                            strings::LIST_DRAWER,
                                         )
                                         .changed();
                                 });
@@ -2865,30 +2937,30 @@ impl ViewerApp {
                             ui.label(strings::PRESENTATION_LABEL);
                             egui::ComboBox::from_id_salt("presentation")
                                 .selected_text(match self.config.ui.presentation {
-                                    Presentation::Short => "短標籤",
-                                    Presentation::ShortFull => "短＋完整",
-                                    Presentation::Full => "只有完整",
+                                    Presentation::Short => strings::PRESENTATION_SHORT,
+                                    Presentation::ShortFull => strings::PRESENTATION_SHORT_FULL,
+                                    Presentation::Full => strings::PRESENTATION_FULL,
                                 })
                                 .show_ui(ui, |ui| {
                                     changed |= ui
                                         .selectable_value(
                                             &mut self.config.ui.presentation,
                                             Presentation::Short,
-                                            "短標籤",
+                                            strings::PRESENTATION_SHORT,
                                         )
                                         .changed();
                                     changed |= ui
                                         .selectable_value(
                                             &mut self.config.ui.presentation,
                                             Presentation::ShortFull,
-                                            "短＋完整",
+                                            strings::PRESENTATION_SHORT_FULL,
                                         )
                                         .changed();
                                     changed |= ui
                                         .selectable_value(
                                             &mut self.config.ui.presentation,
                                             Presentation::Full,
-                                            "只有完整",
+                                            strings::PRESENTATION_FULL,
                                         )
                                         .changed();
                                 });
@@ -2967,6 +3039,7 @@ impl ViewerApp {
             self.apply_config_changes(ctx, &old);
         }
         if reset {
+            let hidden_before = self.config.ui.show_hidden;
             self.config = Config::default();
             theme::apply_style(ctx, self.config.ui.font_size);
             self.applied_font = self.config.ui.font_size;
@@ -2975,6 +3048,9 @@ impl ViewerApp {
             }
             self.config_dirty_at = None;
             self.engine.set_show_hidden(self.config.ui.show_hidden);
+            if hidden_before != self.config.ui.show_hidden {
+                self.rescan();
+            }
         }
         if folder {
             self.modal = None;
@@ -3003,21 +3079,21 @@ impl ViewerApp {
                             .min_col_width(72.0)
                             .spacing([18.0, 4.0])
                             .show(ui, |ui| {
-                                ui.strong("指令");
-                                ui.strong("快捷鍵");
-                                ui.strong("滑鼠入口");
-                                ui.strong("短標籤");
+                                ui.strong(strings::HELP_COMMAND);
+                                ui.strong(strings::HELP_SHORTCUT);
+                                ui.strong(strings::HELP_MOUSE_ENTRY);
+                                ui.strong(strings::PRESENTATION_SHORT);
                                 ui.end_row();
                                 for cmd in Command::ALL {
-                                    ui.label(cmd.full_label());
-                                    ui.label(cmd.shortcut());
-                                    ui.label(cmd.mouse_entry());
-                                    ui.label(cmd.short_label(self.playing));
+                                    ui.label(strings::command_full(cmd));
+                                    ui.label(strings::command_shortcut(cmd));
+                                    ui.label(strings::command_mouse(cmd));
+                                    ui.label(strings::command_short(cmd, self.playing));
                                     ui.end_row();
                                 }
                                 ui.label(strings::OPEN_FOLDER);
-                                ui.label("（無）");
-                                ui.label("清單標頭、空狀態");
+                                ui.label(strings::HELP_NONE);
+                                ui.label(strings::HELP_MOUSE_ONLY);
                                 ui.label("—");
                                 ui.end_row();
                             });
@@ -3134,29 +3210,82 @@ impl ViewerApp {
 
     // -------------------------------------------------------------- misc
 
-    fn screenshot_tick(&mut self, ctx: &egui::Context) {
-        let Ok(path) = std::env::var("IMAGE_VIEWER_SHOT") else {
+    fn preview_for(
+        &self,
+        path: &Path,
+        meta: &SourceMeta,
+        ctx: &egui::Context,
+    ) -> Option<(egui::TextureHandle, Size, ViewSig)> {
+        if self.zoom != Zoom::Fit {
+            return None;
+        }
+        let (tex, size) = self.previews.get(path)?;
+        let display = display_size(meta.size, meta.orientation, &[]);
+        let ppp = ctx.pixels_per_point();
+        let zoom = Self::fit_zoom(display, self.canvas_rect, ppp);
+        let target = Size::new(
+            ((display.w as f32 * zoom).round() as u32).max(1),
+            ((display.h as f32 * zoom).round() as u32).max(1),
+        );
+        if *size != target {
+            return None;
+        }
+        let level = render::select_level(display, target, render::max_level(display));
+        Some((tex.clone(), *size, ViewSig::Fit { target, level }))
+    }
+
+    fn maybe_prefetch(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.zoom != Zoom::Fit
+            || self.playing
+            || self.modal.is_some()
+            || self.busy()
+            || self.crop.is_some()
+        {
+            return;
+        }
+        if self.display_tex.is_none() || self.loading_since.is_some() {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        let viewport = Size::new(
+            (self.canvas_rect.width() * ppp).round().max(1.0) as u32,
+            (self.canvas_rect.height() * ppp).round().max(1.0) as u32,
+        );
+        if viewport.is_empty() {
+            return;
+        }
+        if viewport != self.preview_viewport {
+            self.preview_viewport = viewport;
+            self.previews.clear();
+            self.prefetch_requested.clear();
+        }
+        if now.duration_since(self.last_activity) < Duration::from_millis(300) {
+            return;
+        }
+        let Some(index) = self.list_index() else {
             return;
         };
-        ctx.request_repaint();
-        if self.frames == 45 {
-            let path = PathBuf::from(path);
-            ctx.request_screenshot(move |image| {
-                let width = image.resolution()[0] as u32;
-                let height = image.resolution()[1] as u32;
-                let mut rgba = Vec::with_capacity(image.pixels().len() * 4);
-                for px in image.pixels() {
-                    rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
-                }
-                if let Err(error) =
-                    image::save_buffer(&path, &rgba, width, height, image::ColorType::Rgba8)
-                {
-                    eprintln!("screenshot failed: {error}");
-                }
-            });
+        let mut neighbors = Vec::new();
+        if let Some(prev) = index.checked_sub(1) {
+            neighbors.push(prev);
         }
-        if self.frames >= 55 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if index + 1 < self.entries.len() {
+            neighbors.push(index + 1);
+        }
+        for neighbor in neighbors {
+            let entry = &self.entries[neighbor];
+            if entry.format.is_none() || self.previews.contains_key(&entry.path) {
+                continue;
+            }
+            if self.prefetch_requested.contains(&entry.path) {
+                continue;
+            }
+            if self
+                .engine
+                .try_prefetch(self.gen, entry.path.clone(), viewport)
+            {
+                self.prefetch_requested.insert(entry.path.clone());
+            }
         }
     }
 
@@ -3184,14 +3313,35 @@ impl ViewerApp {
                 ctx.request_repaint_after(at - now);
             }
         }
+        if let Some(at) = self.resize_at {
+            let due = at + RESIZE_DEBOUNCE;
+            let now = Instant::now();
+            if now >= due {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+        if self.entries.iter().any(|entry| {
+            entry
+                .fade_start
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+        }) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 }
 
 impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.frames += 1;
         let now = Instant::now();
+        let had_input = ctx.input(|i| {
+            !i.events.is_empty() || i.pointer.any_down() || i.smooth_scroll_delta != Vec2::ZERO
+        });
+        if had_input {
+            self.last_activity = now;
+        }
         self.handle_close_request(&ctx);
         self.poll_engine(&ctx);
         self.poll_dialogs(&ctx);
@@ -3232,8 +3382,8 @@ impl eframe::App for ViewerApp {
         }
 
         self.draw(ui);
+        self.maybe_prefetch(&ctx, now);
         self.tick_persistence(now);
-        self.screenshot_tick(&ctx);
         self.request_repaint(&ctx);
     }
 }
@@ -3249,17 +3399,21 @@ fn command_button(
 ) -> bool {
     let enabled = cmd.enabled(ctxb);
     let label = match presentation {
-        Presentation::Short => cmd.short_label(playing).to_owned(),
-        Presentation::ShortFull => format!("{}  {}", cmd.short_label(playing), cmd.full_label()),
-        Presentation::Full => cmd.full_label().to_owned(),
+        Presentation::Short => strings::command_short(cmd, playing).to_owned(),
+        Presentation::ShortFull => format!(
+            "{}  {}",
+            strings::command_short(cmd, playing),
+            strings::command_full(cmd)
+        ),
+        Presentation::Full => strings::command_full(cmd).to_owned(),
     };
     let response = ui.add_enabled(
         enabled,
         egui::Button::new(label).min_size(Vec2::new(34.0, 24.0)),
     );
     response
-        .on_hover_text(cmd.tooltip())
-        .on_disabled_hover_text(cmd.tooltip())
+        .on_hover_text(strings::command_tooltip(cmd))
+        .on_disabled_hover_text(strings::command_tooltip(cmd))
         .clicked()
         && enabled
 }
@@ -3291,25 +3445,6 @@ fn upload(
             egui::TextureOptions::NEAREST
         },
     ))
-}
-
-fn tile_pixel_size(display: Size, key: TileKey) -> (u32, u32) {
-    let dl = render::level_display_size(display, key.level);
-    (
-        dl.w.saturating_sub(key.x * render::TILE)
-            .clamp(1, render::TILE),
-        dl.h.saturating_sub(key.y * render::TILE)
-            .clamp(1, render::TILE),
-    )
-}
-
-fn tile_full_rect(display: Size, key: TileKey) -> (u32, u32, u32, u32) {
-    let span = render::TILE.saturating_mul(1u32.checked_shl(key.level).unwrap_or(u32::MAX));
-    let x0 = key.x.saturating_mul(span).min(display.w);
-    let y0 = key.y.saturating_mul(span).min(display.h);
-    let x1 = (x0.saturating_add(span)).min(display.w);
-    let y1 = (y0.saturating_add(span)).min(display.h);
-    (x0, y0, x1.max(x0 + 1), y1.max(y0 + 1))
 }
 
 fn thumb_key_for(path: &Path) -> Option<ThumbKey> {
@@ -3608,15 +3743,6 @@ fn constrain_rect(
     }
 }
 
-fn debug_rect() -> Option<Rect> {
-    let text = std::env::var("IMAGE_VIEWER_CROP_RECT").ok()?;
-    let parts: Vec<u32> = text
-        .split(',')
-        .filter_map(|part| part.trim().parse().ok())
-        .collect();
-    (parts.len() == 4).then(|| Rect::new(parts[0], parts[1], parts[2], parts[3]))
-}
-
 // ------------------------------------------------------------------ startup
 
 pub fn run(path: Option<PathBuf>) -> i32 {
@@ -3625,11 +3751,14 @@ pub fn run(path: Option<PathBuf>) -> i32 {
     let config_loaded = settings::load_config(&paths.config_path());
     let state_loaded = settings::load_state(&paths.state_path());
     if let Some(warning) = &state_loaded.warning {
-        tracing::warn!("state: {warning}");
+        tracing::warn!("state: {warning:?}");
     }
     let config = config_loaded.value;
     let state = state_loaded.value.pruned();
-    let warning = config_loaded.warning;
+    let warning = config_loaded.warning.map(|warning| match warning {
+        settings::LoadWarning::Corrupt { backup } => strings::config_corrupt(&backup),
+        settings::LoadWarning::Unreadable { path, kind } => strings::config_unreadable(&path, kind),
+    });
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([state.window.width as f32, state.window.height as f32])
         .with_min_inner_size([settings::MIN_WINDOW.0 as f32, settings::MIN_WINDOW.1 as f32])
@@ -3789,7 +3918,7 @@ mod tests {
     #[test]
     fn tile_full_rect_covers_display() {
         let display = Size::new(1000, 700);
-        let (x0, y0, x1, y1) = tile_full_rect(
+        let rect = render::tile_full_rect(
             display,
             TileKey {
                 level: 1,
@@ -3797,6 +3926,7 @@ mod tests {
                 y: 0,
             },
         );
+        let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
         assert_eq!((x0, y0), (0, 0));
         assert_eq!(x1, 1000);
         assert_eq!(y1, 700);

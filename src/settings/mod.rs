@@ -177,25 +177,22 @@ impl Config {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum LoadWarning {
+    Corrupt { backup: PathBuf },
+    Unreadable { path: PathBuf, kind: io::ErrorKind },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Loaded<T> {
     pub value: T,
-    pub warning: Option<String>,
+    pub warning: Option<LoadWarning>,
     pub backed_up: bool,
 }
 
 pub fn load_config(path: &Path) -> Loaded<Config> {
     let mut loaded = load_toml::<Config>(path);
     loaded.value = loaded.value.normalized();
-    if loaded.warning.is_some() {
-        loaded.warning = Some(format!(
-            "設定檔損壞，已備份為 {}，使用預設值",
-            backup_name(path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        ));
-    }
     loaded
 }
 
@@ -219,7 +216,10 @@ where
         Err(error) => {
             return Loaded {
                 value: T::default(),
-                warning: Some(format!("無法讀取 {}：{error}", path.display())),
+                warning: Some(LoadWarning::Unreadable {
+                    path: path.to_path_buf(),
+                    kind: error.kind(),
+                }),
                 backed_up: false,
             };
         }
@@ -241,10 +241,9 @@ where
     let backed_up = backup(path).is_ok();
     Loaded {
         value: T::default(),
-        warning: Some(format!(
-            "檔案損壞，已備份為 {}",
-            backup_name(path).display()
-        )),
+        warning: Some(LoadWarning::Corrupt {
+            backup: backup_name(path),
+        }),
         backed_up,
     }
 }
@@ -658,9 +657,8 @@ mod tests {
 
 /// `blake3(path + mtime + size + schema + px)` (spec §3.5).
 pub fn thumbnail_digest(key: &crate::core::ThumbKey) -> [u8; 32] {
-    use std::os::unix::ffi::OsStrExt;
     let mut hasher = blake3::Hasher::new();
-    let path = key.path.as_os_str().as_bytes();
+    let path = key.path.as_os_str().as_encoded_bytes();
     hasher.update(&(path.len() as u64).to_le_bytes());
     hasher.update(path);
     let mtime = key

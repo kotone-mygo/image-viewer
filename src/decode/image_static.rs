@@ -15,6 +15,30 @@ pub fn open(
     format: Format,
     metadata: SourceMetadata,
 ) -> Result<Box<dyn ImageSource>, ViewerError> {
+    // Read only the header first: the 375 MP gate must reject before the file
+    // is loaded and decoded (spec §3.8 invariant 13).
+    let header = std::fs::File::open(path).map_err(|e| io_error(path, &e))?;
+    let header = std::io::BufReader::new(header);
+    use image::ImageDecoder;
+    let size = match format {
+        Format::Bmp => image::codecs::bmp::BmpDecoder::new(header)
+            .map_err(|e| map_error(path, format, e))?
+            .dimensions(),
+        Format::Ico => image::codecs::ico::IcoDecoder::new(header)
+            .map_err(|e| map_error(path, format, e))?
+            .dimensions(),
+        Format::Qoi => image::codecs::qoi::QoiDecoder::new(header)
+            .map_err(|e| map_error(path, format, e))?
+            .dimensions(),
+        other => {
+            return Err(ViewerError::internal(format!(
+                "static decoder for {other:?}"
+            )));
+        }
+    };
+    let header_size = Size::new(size.0, size.1);
+    check_size(header_size, format)?;
+
     let bytes = std::fs::read(path).map_err(|e| io_error(path, &e))?;
     let image_format = match format {
         Format::Bmp => image::ImageFormat::Bmp,

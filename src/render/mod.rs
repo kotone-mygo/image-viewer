@@ -305,6 +305,25 @@ pub fn fit_pixels(
     }))
 }
 
+/// Pixel size of a tile at the edge of the display (normally 512²).
+pub fn tile_pixel_size(display: Size, key: TileKey) -> Size {
+    let dl = level_display_size(display, key.level);
+    Size::new(
+        dl.w.saturating_sub(key.x * TILE).clamp(1, TILE),
+        dl.h.saturating_sub(key.y * TILE).clamp(1, TILE),
+    )
+}
+
+/// Full-display-coordinate rectangle covered by a tile.
+pub fn tile_full_rect(display: Size, key: TileKey) -> Rect {
+    let span = TILE.saturating_mul(1u32.checked_shl(key.level).unwrap_or(u32::MAX));
+    let x0 = key.x.saturating_mul(span).min(display.w);
+    let y0 = key.y.saturating_mul(span).min(display.h);
+    let x1 = (x0.saturating_add(span)).min(display.w).max(x0 + 1);
+    let y1 = (y0.saturating_add(span)).min(display.h).max(y0 + 1);
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
 /// Tile path: upright display-oriented 512² tile pixels.
 pub fn tile_pixels(
     level: &Level,
@@ -313,10 +332,7 @@ pub fn tile_pixels(
     key: TileKey,
     nearest: bool,
 ) -> (Vec<u8>, Size) {
-    let dl = level_display_size(full_display, key.level);
-    let tw = dl.w.saturating_sub(key.x * TILE).clamp(1, TILE);
-    let th = dl.h.saturating_sub(key.y * TILE).clamp(1, TILE);
-    let size = Size::new(tw, th);
+    let size = tile_pixel_size(full_display, key);
     let scale = 1u64 << key.level;
     let step = scale as f32;
     let origin_x = key.x * TILE;

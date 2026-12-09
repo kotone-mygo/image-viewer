@@ -16,13 +16,13 @@
 | --- | --- |
 | `cargo fmt --check` | 通過 |
 | `cargo clippy --all-targets -- -D warnings` | 通過 |
-| `cargo test` | 76 tests 通過（58 lib＋2 CLI＋10 decoder＋6 engine） |
+| `cargo test` | 82 tests 通過（61 lib＋2 CLI＋11 decoder＋8 engine） |
 | `cargo build --release` | 通過；不需要系統套件 |
 | 乾淨 checkout 的 `cargo build` | 以本 repo 的 workspace 驗證（依賴全為 Cargo） |
 
-測試涵蓋：Rect 夾邊、Orientation 1–8、Level 選擇、Command 啟用矩陣、自然排序、config 版本／損壞／`.bak`、state 裁剪、縮圖 key、thumbnail cache 路徑、JPEG／PNG／BMP／ICO／QOI／TIFF 解碼、EXIF Orientation、截斷檔、未來格式 `Unavailable`、GIF／APNG／動畫 WebP、16-bit／alpha／1×1、Save As 的旋轉＋裁切像素、JPEG／PNG metadata（ICC、Orientation=1、PixelX/Y、IFD1 斷開）、輸出 mode、tmp 清理、thumbnail lane 與磁碟 cache、目錄過濾與 magic mismatch、Engine fit／tile／frame、worker wake-up、CLI `--help`／`--version`／未知選項。
+測試涵蓋：Rect 夾邊、Orientation 1–8、Level 選擇、Command 啟用矩陣、自然排序、config 版本／損壞／`.bak`／`short_full`、state 裁剪、log 輪替、縮圖 key、thumbnail cache 路徑、JPEG／PNG／BMP／ICO／QOI／TIFF 解碼、EXIF Orientation、截斷檔、>375 MP 的 pre-decode gate、未來格式 `Unavailable`、GIF／APNG／動畫 WebP、16-bit／alpha／1×1、Save As 的旋轉＋裁切像素、JPEG／PNG metadata（ICC、Orientation=1、PixelX/Y、IFD1 斷開）、輸出 mode、tmp 清理、thumbnail lane 與磁碟 cache、目錄過濾與 magic mismatch、Engine fit／tile／frame／prefetch／wake-up／scan 序號、CLI `--help`／`--version`／未知選項。
 
-## 手動 smoke（WSLg，透過 app 自截圖）
+## 手動 smoke（WSLg；驗證時使用暫時的 app 自截圖 hook，該 hook 不在最終 build）
 
 實際開過並看過以下畫面：
 
@@ -46,11 +46,13 @@
 
 | case | pixels | fit ms | tile ms（單一 512²） | thumb ms（24 MP） |
 | --- | --- | --- | --- | --- |
-| 8 MP | 7,998,434 | 35.3 | 4.6 | 23.0 |
-| 24 MP | 24,000,000 | 119.2 | 4.5 | 59.0 |
-| 100 MP | 100,000,000 | 529.3 | 4.7 | 268.9 |
+| 8 MP | 7,998,434 | 36.9 | 4.5 | 22.4 |
+| 24 MP | 24,000,000 | 115.6 | 3.7 | 58.8 |
+| 100 MP | 100,000,000 | 345.3 | 3.2 | 215.3 |
 
-- 24 MP fit 119 ms（target ≤600 ms）、100 MP fit 529 ms（target ≤4 s）、24 MP 縮圖 59 ms（target ≤300 ms）。
+- 24 MP fit 115.6 ms（target ≤600 ms）、100 MP fit 345.3 ms（target ≤4 s）、24 MP 縮圖 58.8 ms（target ≤300 ms）。
+- Actual Size 100 MP／1920×1080：CPU 渲染 12.3 fps（81.6 ms/幀、42 tiles/幀、單 tile 1 MB）；低於 ≥30 fps target，列為 WSLg baseline，不是 gate。
+- Animation 512² fit：0.12 ms/幀 CPU 渲染（不含 UI 時鐘或 decode I/O）。
 - 這些數字只代表 WSLg／software Vulkan；原生 Linux＋硬體 GPU 的 baseline 仍列 §7.2 #1。
 
 ## 未驗證／待原生機
@@ -68,5 +70,6 @@
 - 抽屜用非 modal 的 egui `Window`（可拖曳標題列、有 `關閉` 與 X），不是無邊框浮板；仍不鎖畫布、不加遮罩。
 - 底部膠卷的檔名疊在縮圖下緣（固定 `density + 40` 高度內），不是縮圖下方另一行。
 - `presentation = full` 在窄視窗會讓固定工具列自動換行、頂列變高；這是 `horizontal_wrapped` 的直接結果。
-- bench 的 tile 數字是單一 tile 的生成時間，不是完整的平移 fps。
-- 契約新增 `SourceMeta.size`、`ThumbReady.size` 與 additive 的 `Engine::set_edits`／`set_wake`／`try_request_frame`；`docs/spec/v1.md` §3.2 已同步。
+- bench 另有 100 MP／1920×1080 的 30 幀平移 CPU 渲染與 512² 動畫 60 幀 CPU 渲染；不是 UI vsync 或 decoder 端到端 fps。
+- **預載 ±1 張 fit level**：idle 300 ms 後對前／後一張排 fit 預載（獨立 prefetch lane，bounded 2、≤16 MB target）；新圖 `Opened` 時若 target 相同就重用該 texture。只涵蓋 fit 模式與相鄰兩張，不含 Actual Size tile。
+- 契約新增 `SourceMeta.size`、`ThumbReady.size`、`PreloadReady` 與 additive 的 `Engine::set_edits`／`set_wake`／`try_request_frame`／`try_prefetch`；`docs/spec/v1.md` §3.2 已同步。

@@ -178,6 +178,41 @@ fn truncated_file_is_corrupt_not_a_panic() {
 }
 
 #[test]
+fn oversized_png_is_rejected_before_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge.png");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut chunk = |kind: &[u8; 4], payload: &[u8]| {
+        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(payload);
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in kind.iter().chain(payload.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        bytes.extend_from_slice(&(!crc).to_be_bytes());
+    };
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    chunk(b"IEND", &[]);
+    std::fs::write(&path, bytes).unwrap();
+    let error = decode::open_source(&path).err().expect("must fail");
+    assert!(
+        matches!(error, ViewerError::ResourceLimit { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn future_formats_return_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.jxl");

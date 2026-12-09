@@ -28,13 +28,36 @@ pub const ONE_FILE: &str = "一次只開一個檔案";
 pub const CACHE_UNWRITABLE: &str = "縮圖快取無法寫入，本次不寫快取";
 pub const THUMB_COUNT_SUFFIX: &str = "張";
 pub const UNDO_LABEL: &str = "復原";
+pub const RATIO: &str = "比例";
 pub const RATIO_FREE: &str = "自由";
 pub const RATIO_ORIGINAL: &str = "原圖";
 pub const RATIO_SQUARE: &str = "1:1";
 pub const RATIO_4_3: &str = "4:3";
 pub const RATIO_16_9: &str = "16:9";
-pub const UNSAVED_TITLE: &str = "尚有未儲存的編輯";
+pub const UNSAVED_TITLE: &str = "尚有未另存的編輯";
 pub const UNSAVED_BODY: &str = "要先另存新檔嗎？";
+pub const TOOLBAR_FIXED: &str = "固定頂列";
+pub const TOOLBAR_COMPACT: &str = "精簡列＋更多";
+pub const LIST_RAIL: &str = "左欄";
+pub const LIST_FILMSTRIP: &str = "底部膠卷";
+pub const LIST_DRAWER: &str = "抽屜";
+pub const PRESENTATION_SHORT: &str = "短標籤";
+pub const PRESENTATION_SHORT_FULL: &str = "短＋完整";
+pub const PRESENTATION_FULL: &str = "只有完整";
+pub const DIRECTORY_LIST: &str = "目錄清單";
+pub const FILE_FALLBACK: &str = "檔案";
+pub const CROP_X: &str = "X";
+pub const CROP_Y: &str = "Y";
+pub const CROP_W: &str = "W";
+pub const CROP_H: &str = "H";
+pub const HELP_COMMAND: &str = "指令";
+pub const HELP_SHORTCUT: &str = "快捷鍵";
+pub const HELP_MOUSE_ENTRY: &str = "滑鼠入口";
+pub const HELP_SHORT: &str = "短標籤";
+pub const HELP_NONE: &str = "（無）";
+pub const HELP_MOUSE_ONLY: &str = "清單標頭、空狀態";
+pub const IMAGE_FILTER: &str = "影像";
+pub const SAVE_EXTENSION_ERROR: &str = "無法另存：請使用 .jpg 或 .png 副檔名";
 pub const OVERWRITE_TITLE: &str = "覆蓋既有檔案？";
 pub const OVERWRITE_SOURCE: &str = "這是原始檔案，覆蓋後無法復原。";
 pub const OVERWRITE_OTHER: &str = "目標檔案已存在，覆蓋後無法復原。";
@@ -62,6 +85,97 @@ pub const HELP_MOUSE_LINES: &[&str] = &[
     "Enter 只在裁切模式套用。",
     "文字欄位有焦點時，全域快捷鍵停用（Esc／Enter 除外）。",
 ];
+
+// ---------------------------------------------------------------- command table
+
+use crate::core::Command;
+
+pub fn command_short(command: Command, playing: bool) -> &'static str {
+    match command {
+        Command::Open => "Open",
+        Command::Prev => "<",
+        Command::Next => ">",
+        Command::ZoomIn => "+",
+        Command::ZoomOut => "-",
+        Command::Fit => "Fit",
+        Command::Actual => "1:1",
+        Command::RotateCw => "R>",
+        Command::RotateCcw => "R<",
+        Command::Crop => "Crop",
+        Command::Undo => "Undo",
+        Command::SaveAs => "Save",
+        Command::Fullscreen => "Full",
+        Command::ToggleList => "List",
+        Command::Help => "?",
+        Command::Settings => "Set",
+        Command::PlayPause => {
+            if playing {
+                "Pause"
+            } else {
+                "Play"
+            }
+        }
+    }
+}
+
+pub fn command_full(command: Command) -> &'static str {
+    match command {
+        Command::Open => "開啟檔案",
+        Command::Prev => "上一張",
+        Command::Next => "下一張",
+        Command::ZoomIn => "放大",
+        Command::ZoomOut => "縮小",
+        Command::Fit => "適合視窗",
+        Command::Actual => "實際大小 100%",
+        Command::RotateCw => "順時針旋轉",
+        Command::RotateCcw => "逆時針旋轉",
+        Command::Crop => "裁切",
+        Command::Undo => "復原",
+        Command::SaveAs => "另存新檔",
+        Command::Fullscreen => "全螢幕",
+        Command::ToggleList => "目錄清單",
+        Command::Help => "快捷鍵說明",
+        Command::Settings => "設定",
+        Command::PlayPause => "播放／暫停",
+    }
+}
+
+pub fn command_shortcut(command: Command) -> &'static str {
+    match command {
+        Command::Open => "Ctrl+O",
+        Command::Prev => "←",
+        Command::Next => "→",
+        Command::ZoomIn => "+",
+        Command::ZoomOut => "-",
+        Command::Fit => "F",
+        Command::Actual => "1",
+        Command::RotateCw => "R",
+        Command::RotateCcw => "Shift+R",
+        Command::Crop => "C",
+        Command::Undo => "Ctrl+Z",
+        Command::SaveAs => "Ctrl+S",
+        Command::Fullscreen => "F11",
+        Command::ToggleList => "Ctrl+B",
+        Command::Help => "?",
+        Command::Settings => "Ctrl+,",
+        Command::PlayPause => "Space",
+    }
+}
+
+pub fn command_mouse(command: Command) -> &'static str {
+    match command {
+        Command::Open => "頂列、空狀態大按鈕",
+        Command::ZoomIn => "頂列、滾輪上、pinch",
+        Command::ZoomOut => "頂列、滾輪下、pinch",
+        Command::Fit | Command::Actual => "頂列、雙擊畫布",
+        Command::PlayPause => "頂列（僅 Animation）",
+        _ => "頂列",
+    }
+}
+
+pub fn command_tooltip(command: Command) -> String {
+    format!("{}（{}）", command_full(command), command_shortcut(command))
+}
 
 pub fn recent_path_display(path: &std::path::Path) -> String {
     path.display().to_string()
@@ -169,4 +283,49 @@ pub fn io_reason(kind: std::io::ErrorKind, save: bool) -> &'static str {
 
 pub fn dialog_failed(detail: &str) -> String {
     format!("無法開啟對話框：{detail}")
+}
+
+pub fn dir_unreadable(path: &std::path::Path) -> String {
+    format!("無法讀取目錄 {}", path.display())
+}
+
+pub fn dir_permission_hint() -> String {
+    "請確認目錄存在與權限。".to_owned()
+}
+
+pub fn directory_title(count: usize) -> String {
+    format!("{DIRECTORY_LIST} · {}", count_label(count))
+}
+
+pub fn config_corrupt(backup: &std::path::Path) -> String {
+    let name = backup
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("設定檔損壞，已備份為 {name}，使用預設值")
+}
+
+pub fn config_unreadable(path: &std::path::Path, kind: std::io::ErrorKind) -> String {
+    format!(
+        "無法讀取設定檔 {}：{}",
+        path.display(),
+        io_reason(kind, false)
+    )
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn every_command_has_a_complete_row() {
+        assert_eq!(Command::ALL.len(), 17);
+        for command in Command::ALL {
+            assert!(!command_full(command).is_empty());
+            assert!(!command_short(command, false).is_empty());
+            assert!(!command_shortcut(command).is_empty());
+            assert!(!command_mouse(command).is_empty());
+            assert!(command_tooltip(command).contains(command_full(command)));
+        }
+    }
 }

@@ -11,7 +11,7 @@ use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 
 use crate::core::{
     display_size, display_transform, DirEntry, Edit, Event, Format, Generation, ImageSource,
-    Orientation, Rect, SaveRequest, Size, SourceMeta, ThumbKey, TileKey, ViewRequest, ViewerError,
+    Orientation, SaveRequest, Size, SourceMeta, ThumbKey, TileKey, ViewRequest, ViewerError,
 };
 use crate::decode;
 use crate::render::{self, Level, Pyramid};
@@ -67,6 +67,12 @@ struct ThumbJob {
     key: ThumbKey,
 }
 
+struct PrefetchJob {
+    gen: Generation,
+    path: PathBuf,
+    viewport: Size,
+}
+
 enum InternalEvent {
     Opened {
         gen: Generation,
@@ -100,6 +106,12 @@ enum InternalEvent {
         gen: Generation,
         index: u32,
         pixels: Arc<Vec<u8>>,
+    },
+    PreloadReady {
+        gen: Generation,
+        path: PathBuf,
+        pixels: Arc<Vec<u8>>,
+        size: Size,
     },
     ThumbReady {
         gen: Generation,
@@ -171,6 +183,7 @@ pub struct Engine {
     events: Receiver<InternalEvent>,
     event_tx: EventSink,
     thumbs: Sender<ThumbJob>,
+    prefetch: Sender<PrefetchJob>,
     gen: Arc<AtomicU64>,
     view_seq: Mutex<u64>,
     scan_seq: Arc<AtomicU64>,
@@ -186,6 +199,7 @@ impl Engine {
         let (events_tx, events_rx) = bounded::<InternalEvent>(EVENT_CHANNEL);
         let events_tx = EventSink::new(events_tx);
         let (thumbs_tx, thumbs_rx) = bounded::<ThumbJob>(THUMB_CHANNEL);
+        let (prefetch_tx, prefetch_rx) = bounded::<PrefetchJob>(2);
         let gen = Arc::new(AtomicU64::new(0));
         let view_seq = Mutex::new(0);
         let scan_seq = Arc::new(AtomicU64::new(1));
@@ -219,6 +233,14 @@ impl Engine {
                 .expect("spawn thumbnail lane");
         }
         {
+            let events = events_tx.clone();
+            let gen = gen.clone();
+            std::thread::Builder::new()
+                .name("prefetch-lane".to_owned())
+                .spawn(move || prefetch_lane(prefetch_rx, events, gen))
+                .expect("spawn prefetch lane");
+        }
+        {
             let paths = paths.clone();
             let _ = std::thread::Builder::new()
                 .name("thumb-gc".to_owned())
@@ -231,6 +253,7 @@ impl Engine {
             events: events_rx,
             event_tx: events_tx,
             thumbs: thumbs_tx,
+            prefetch: prefetch_tx,
             gen,
             view_seq,
             scan_seq,
@@ -268,7 +291,7 @@ impl Engine {
     }
 
     /// Scan a directory, invalidating any older scan (spec §3.3).
-    pub fn open_dir(&self, path: PathBuf) {
+    pub fn open_dir(&self, path: PathBuf) -> Generation {
         let scan = self.scan_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let events = self.events_sender();
         let scan_seq = self.scan_seq.clone();
@@ -277,6 +300,7 @@ impl Engine {
             .name(format!("scan-{scan}"))
             .spawn(move || scan_dir(path, scan, hidden, scan_seq, events))
             .expect("spawn scan worker");
+        scan
     }
 
     /// Clone of the event sender, used by the scan and save workers.
@@ -331,6 +355,20 @@ impl Engine {
             .try_send(Job {
                 gen,
                 kind: JobKind::Frame { index, edits },
+            })
+            .is_ok()
+    }
+
+    /// Queue an idle fit-level prefetch for a neighbouring file (spec §3.3).
+    pub fn try_prefetch(&self, gen: Generation, path: PathBuf, viewport: Size) -> bool {
+        if gen == 0 || gen != self.current_gen() {
+            return false;
+        }
+        self.prefetch
+            .try_send(PrefetchJob {
+                gen,
+                path,
+                viewport,
             })
             .is_ok()
     }
@@ -465,6 +503,23 @@ impl Engine {
                     }
                     bytes += pixels.len();
                     out.push(Event::TileReady { gen, key, pixels });
+                }
+                InternalEvent::PreloadReady {
+                    gen,
+                    path,
+                    pixels,
+                    size,
+                } => {
+                    if gen != now_gen {
+                        continue;
+                    }
+                    bytes += pixels.len();
+                    out.push(Event::PreloadReady {
+                        gen,
+                        path,
+                        pixels,
+                        size,
+                    });
                 }
                 InternalEvent::FrameReady { gen, index, pixels } => {
                     if gen != now_gen {
@@ -797,7 +852,7 @@ fn render_view(
                     return;
                 }
             };
-            let keys = tile_keys(display, level, rect);
+            let keys = render::visible_tile_keys(display, level, rect);
             let nearest = scale >= 1.0;
             for key in keys {
                 if gen.load(Ordering::SeqCst) != image.gen {
@@ -814,10 +869,6 @@ fn render_view(
             }
         }
     }
-}
-
-fn tile_keys(display: Size, level: u32, rect: Rect) -> Vec<TileKey> {
-    render::visible_tile_keys(display, level, rect)
 }
 
 fn render_frame(
@@ -865,6 +916,9 @@ fn render_frame(
         return;
     }
     image.current_frame = index;
+    // Replace level 0 so the tile path follows the animation (spec §5.5).
+    let level0 = Arc::new(Level::new(0, frame.size(), Arc::new(frame.rgba8)));
+    image.pyramid = Pyramid::new(level0, render::DECODED_BUDGET);
     let display = display_size(image.meta.size, image.meta.orientation, &edits.edits);
     let transform = display_transform(image.meta.size, image.meta.orientation, &edits.edits);
     let capped = cap_size(display, 4096);
@@ -899,6 +953,61 @@ fn render_frame(
             events.send(InternalEvent::Failed {
                 gen: image.gen,
                 error,
+            });
+        }
+    }
+}
+
+// ------------------------------------------------------------------ prefetch
+
+fn prefetch_lane(jobs: Receiver<PrefetchJob>, events: EventSink, gen: Arc<AtomicU64>) {
+    while let Ok(job) = jobs.recv() {
+        if gen.load(Ordering::SeqCst) != job.gen {
+            continue;
+        }
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let (mut source, _) = decode::open_source(&job.path)?;
+            let frame = source.frame(
+                0,
+                &crate::core::RenderRequest {
+                    max_dimension: None,
+                    quality: crate::core::DecodeQuality::Full,
+                },
+            )?;
+            let display = display_size(frame.size(), frame.orientation, &[]);
+            let zoom = if display.is_empty() {
+                1.0
+            } else {
+                (job.viewport.w as f32 / display.w as f32)
+                    .min(job.viewport.h as f32 / display.h as f32)
+                    .clamp(0.05, 16.0)
+            };
+            let target = Size::new(
+                ((display.w as f32 * zoom).round() as u32).max(1),
+                ((display.h as f32 * zoom).round() as u32).max(1),
+            );
+            if target.area() as usize * 4 > render::UPLOAD_BUDGET {
+                return Ok(None);
+            }
+            let level = render::select_level(display, target, render::max_level(display));
+            let frame_size = frame.size();
+            let orientation = frame.orientation;
+            let level0 = Arc::new(Level::new(0, frame_size, Arc::new(frame.rgba8)));
+            let mut pyramid = Pyramid::new(level0, render::DECODED_BUDGET);
+            let level = pyramid.get_or_build(level)?;
+            let transform = display_transform(frame_size, orientation, &[]);
+            let pixels = render::fit_pixels(&level, display, transform, target)?;
+            Ok::<_, ViewerError>(Some((pixels, target)))
+        }));
+        if gen.load(Ordering::SeqCst) != job.gen {
+            continue;
+        }
+        if let Ok(Ok(Some((pixels, size)))) = result {
+            events.send(InternalEvent::PreloadReady {
+                gen: job.gen,
+                path: job.path,
+                pixels: Arc::new(pixels),
+                size,
             });
         }
     }
@@ -1325,12 +1434,12 @@ fn error_kind(error: &std::io::Error) -> std::io::ErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{Format, Orientation, Rect};
+    use crate::core::{Orientation, Rect};
 
     #[test]
     fn tile_keys_cover_and_ring() {
         let display = Size::new(3000, 1000);
-        let keys = tile_keys(display, 0, Rect::new(600, 600, 400, 400));
+        let keys = render::visible_tile_keys(display, 0, Rect::new(600, 600, 400, 400));
         assert!(keys.contains(&TileKey {
             level: 0,
             x: 1,
@@ -1352,7 +1461,7 @@ mod tests {
     #[test]
     fn tile_keys_at_edges_do_not_panic() {
         let display = Size::new(100, 100);
-        let keys = tile_keys(display, 3, Rect::new(99, 99, 1, 1));
+        let keys = render::visible_tile_keys(display, 3, Rect::new(99, 99, 1, 1));
         assert_eq!(
             keys,
             vec![TileKey {
@@ -1397,6 +1506,5 @@ mod tests {
         let state = EditState::default();
         assert_eq!(state.orientation, Orientation::Normal);
         assert!(state.edits.is_empty());
-        assert!(Format::Jpeg.is_editable_source());
     }
 }
