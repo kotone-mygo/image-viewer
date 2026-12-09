@@ -5,6 +5,7 @@
 mod canvas;
 mod chrome;
 mod samples;
+mod settings;
 mod theme;
 
 use std::collections::VecDeque;
@@ -37,7 +38,7 @@ fn main() -> eframe::Result<()> {
 
 // ---------------------------------------------------------------- variants
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Preset {
     A,
     B,
@@ -53,7 +54,7 @@ impl Preset {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToolbarStyle {
     Fixed,
     Compact,
@@ -69,7 +70,7 @@ impl ToolbarStyle {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ListStyle {
     Rail,
     Filmstrip,
@@ -85,7 +86,7 @@ impl ListStyle {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Density {
     S,
     M,
@@ -115,7 +116,7 @@ impl Density {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Presentation {
     Icon,
     IconText,
@@ -138,7 +139,7 @@ impl Presentation {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FontScale {
     S,
     M,
@@ -377,7 +378,7 @@ pub(crate) struct App {
     pub(crate) show_list: bool,
 
     pub(crate) crop_mode: bool,
-    pub(crate) crop_draft: NormRect,
+    pub(crate) crop_draft: Option<NormRect>,
     pub(crate) crop_ratio: CropRatio,
     pub(crate) crop_drag: Option<canvas::CropDrag>,
 
@@ -399,11 +400,14 @@ pub(crate) struct App {
     pub(crate) auto_crop: bool,
     pub(crate) switcher_collapsed: bool,
     pub(crate) demo: bool,
+    pub(crate) toggle_once: bool,
+    pub(crate) persist: bool,
+    pub(crate) last_saved: settings::Settings,
     pub(crate) screenshot: Option<(PathBuf, f64)>,
     pub(crate) shot_done: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CropRatio {
     Free,
     Original,
@@ -443,7 +447,8 @@ impl CropRatio {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        theme::apply_style(&cc.egui_ctx, FontScale::M.px());
+        let prefs = settings::load();
+        theme::apply_style(&cc.egui_ctx, prefs.font.px());
         let entries = samples::scan(&dir);
         let pending = (0..entries.len()).collect();
         let has_entries = !entries.is_empty();
@@ -460,15 +465,15 @@ impl App {
             canvas_rect: Rect::ZERO,
             ppp: 1.0,
             preset: Preset::A,
-            toolbar_style: ToolbarStyle::Fixed,
-            list_style: ListStyle::Rail,
-            density: Density::M,
-            presentation: Presentation::IconText,
-            font_scale: FontScale::M,
-            applied_font: FontScale::M,
-            show_list: true,
+            toolbar_style: prefs.toolbar,
+            list_style: prefs.list,
+            density: prefs.density,
+            presentation: prefs.presentation,
+            font_scale: prefs.font,
+            applied_font: prefs.font,
+            show_list: prefs.show_list,
             crop_mode: false,
-            crop_draft: NormRect::FULL,
+            crop_draft: None,
             crop_ratio: CropRatio::Free,
             crop_drag: None,
             cheat: std::env::var("PROTO_CHEAT").is_ok(),
@@ -488,6 +493,10 @@ impl App {
             auto_crop: std::env::var("PROTO_CROP").is_ok(),
             switcher_collapsed: false,
             demo: std::env::var("PROTO_DEMO").is_ok(),
+            toggle_once: std::env::var("PROTO_TOGGLE").is_ok(),
+            persist: std::env::var("PROTO_SCREENSHOT").is_err()
+                && std::env::var("PROTO_PRESET").is_err(),
+            last_saved: prefs,
 
             screenshot: None,
             shot_done: false,
@@ -626,7 +635,7 @@ impl App {
                 // Keep the fit/actual mode across images (consensus #14); only re-centre.
                 self.pan = Vec2::ZERO;
                 self.crop_mode = false;
-                self.crop_draft = NormRect::FULL;
+                self.crop_draft = None;
                 self.load_started = self.now;
                 self.loading_until = self.now + 0.7;
                 if let Some(i) = self.entries.iter().position(|e| e.path == path) {
@@ -668,9 +677,13 @@ impl App {
             }
             Cmd::Crop => {
                 self.crop_mode = true;
-                self.crop_draft = NormRect::FULL;
+                self.crop_draft = None;
                 self.crop_ratio = CropRatio::Free;
                 self.crop_drag = None;
+                // Cropping always starts from a whole, fitted image so the
+                // selection never starts off-screen at high zoom.
+                self.fit_mode = true;
+                self.pan = Vec2::ZERO;
             }
             Cmd::Undo => {
                 if let Some(prev) = self.undo.pop() {
@@ -827,28 +840,49 @@ impl App {
 
     pub(crate) fn cancel_crop(&mut self) {
         self.crop_mode = false;
-        self.crop_draft = NormRect::FULL;
+        self.crop_draft = None;
         self.crop_drag = None;
     }
 
     pub(crate) fn apply_crop(&mut self) {
+        let Some(draft) = self.crop_draft else {
+            self.show_toast("先在畫面上拖曳選取裁切範圍", 2.5);
+            return;
+        };
         self.undo.push(self.edits);
         self.edits.crop = Some(match self.edits.crop {
-            Some(old) => {
-                let d = self.crop_draft;
-                NormRect {
-                    x0: old.x0 + d.x0 * old.w(),
-                    y0: old.y0 + d.y0 * old.h(),
-                    x1: old.x0 + d.x1 * old.w(),
-                    y1: old.y0 + d.y1 * old.h(),
-                }
-            }
-            None => self.crop_draft,
+            Some(old) => NormRect {
+                x0: old.x0 + draft.x0 * old.w(),
+                y0: old.y0 + draft.y0 * old.h(),
+                x1: old.x0 + draft.x1 * old.w(),
+                y1: old.y0 + draft.y1 * old.h(),
+            },
+            None => draft,
         });
         self.crop_mode = false;
-        self.crop_draft = NormRect::FULL;
+        self.crop_draft = None;
         self.crop_drag = None;
         self.show_toast("已套用裁切（非破壞性；另存新檔在原型中不寫檔）", 3.0);
+    }
+
+    pub(crate) fn apply_settings(&mut self, s: settings::Settings) {
+        self.toolbar_style = s.toolbar;
+        self.list_style = s.list;
+        self.density = s.density;
+        self.presentation = s.presentation;
+        self.font_scale = s.font;
+        self.show_list = s.show_list;
+    }
+
+    pub(crate) fn current_settings(&self) -> settings::Settings {
+        settings::Settings {
+            toolbar: self.toolbar_style,
+            list: self.list_style,
+            density: self.density,
+            presentation: self.presentation,
+            font: self.font_scale,
+            show_list: self.show_list,
+        }
     }
 
     fn handle_dropped(&mut self, ctx: &egui::Context) {
@@ -892,13 +926,17 @@ impl eframe::App for App {
             self.demo = false;
             self.exec(&ctx, Cmd::RotateCw);
             self.crop_mode = true;
-            self.crop_draft = NormRect {
+            self.crop_draft = Some(NormRect {
                 x0: 0.25,
                 y0: 0.2,
                 x1: 0.75,
                 y1: 0.8,
-            };
+            });
             self.apply_crop();
+        }
+        if self.toggle_once && self.now > 0.0 {
+            self.toggle_once = false;
+            self.density = Density::L;
         }
         if self.auto_crop && self.loaded.is_some() {
             self.auto_crop = false;
@@ -1022,6 +1060,16 @@ impl eframe::App for App {
         }
         if self.screenshot.is_some() && !self.shot_done {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Any layout change (settings window or prototype switcher) is persisted
+        // so the next start comes back to the same layout.
+        let current = self.current_settings();
+        if current != self.last_saved {
+            self.last_saved = current;
+            if self.persist {
+                settings::save(&current);
+            }
         }
     }
 }

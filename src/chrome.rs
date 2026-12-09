@@ -173,7 +173,7 @@ impl App {
     pub(crate) fn crop_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.label(egui::RichText::new("裁切模式").strong())
-                .on_hover_text("拖曳把手調整；比例鎖只影響接下來的拖曳。Enter 套用、Esc 取消。");
+                .on_hover_text("在畫面上拖曳選取範圍；拖曳把手調整大小；比例鎖影響選取與拖曳。");
             ui.separator();
             for r in CropRatio::ALL {
                 if ui
@@ -187,13 +187,22 @@ impl App {
             ui.separator();
             let (dw, dh) = self.disp_px().unwrap_or((1, 1));
             let (dwf, dhf) = (dw.max(1) as f32, dh.max(1) as f32);
-            let mut x = self.crop_draft.x0 * dwf;
-            let mut y = self.crop_draft.y0 * dhf;
-            let mut w = self.crop_draft.w() * dwf;
-            let mut h = self.crop_draft.h() * dhf;
+            let draft = self.crop_draft;
+            let has = draft.is_some();
+            let d = draft.unwrap_or(NormRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 0.0,
+                y1: 0.0,
+            });
+            let mut x = d.x0 * dwf;
+            let mut y = d.y0 * dhf;
+            let mut w = d.w() * dwf;
+            let mut h = d.h() * dhf;
             let mut changed = false;
             changed |= ui
-                .add(
+                .add_enabled(
+                    has,
                     egui::DragValue::new(&mut x)
                         .speed(1.0)
                         .range(0.0..=dwf)
@@ -201,7 +210,8 @@ impl App {
                 )
                 .changed();
             changed |= ui
-                .add(
+                .add_enabled(
+                    has,
                     egui::DragValue::new(&mut y)
                         .speed(1.0)
                         .range(0.0..=dhf)
@@ -209,33 +219,38 @@ impl App {
                 )
                 .changed();
             changed |= ui
-                .add(
+                .add_enabled(
+                    has,
                     egui::DragValue::new(&mut w)
                         .speed(1.0)
-                        .range(1.0..=dwf)
+                        .range(0.0..=dwf)
                         .prefix("W "),
                 )
                 .changed();
             changed |= ui
-                .add(
+                .add_enabled(
+                    has,
                     egui::DragValue::new(&mut h)
                         .speed(1.0)
-                        .range(1.0..=dhf)
+                        .range(0.0..=dhf)
                         .prefix("H "),
                 )
                 .changed();
-            if changed {
+            if changed && has {
                 let x0 = (x / dwf).clamp(0.0, 1.0);
                 let y0 = (y / dhf).clamp(0.0, 1.0);
                 let x1 = ((x + w) / dwf).clamp(x0 + 0.001, 1.0);
                 let y1 = ((y + h) / dhf).clamp(y0 + 0.001, 1.0);
-                self.crop_draft = NormRect { x0, y0, x1, y1 };
+                self.crop_draft = Some(NormRect { x0, y0, x1, y1 });
                 if self.crop_ratio_screen().is_some() {
                     self.reshape_crop_to_ratio();
                 }
             }
             ui.separator();
-            if ui.button("套用（Enter）").clicked() {
+            if ui
+                .add_enabled(has, egui::Button::new("套用（Enter）"))
+                .clicked()
+            {
                 self.apply_crop();
             }
             if ui.button("取消（Esc）").clicked() {
@@ -614,10 +629,7 @@ impl App {
                                     Preset::B => "B",
                                     Preset::C => "C",
                                 };
-                                let r = ui
-                                    .selectable_label(self.preset == p, text)
-                                    .on_hover_text(p.label());
-                                if r.clicked() {
+                                if ui.button(text).on_hover_text(p.label()).clicked() {
                                     self.preset = p;
                                     self.set_preset();
                                 }
@@ -741,20 +753,102 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .default_pos(egui::pos2(360.0, 150.0))
-            .default_width(380.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                ui.label(egui::RichText::new("字級").strong());
+                ui.set_min_width(540.0);
+                ui.label(
+                    egui::RichText::new("版面設定會自動記住，下次啟動沿用。")
+                        .small()
+                        .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+
                 ui.horizontal(|ui| {
-                    for s in [FontScale::S, FontScale::M, FontScale::L] {
+                    ui.label(egui::RichText::new("工具列").strong());
+                    for t in [
+                        crate::ToolbarStyle::Fixed,
+                        crate::ToolbarStyle::Compact,
+                        crate::ToolbarStyle::Floating,
+                    ] {
                         if ui
-                            .selectable_label(self.font_scale == s, format!("{} pt", s.label()))
+                            .selectable_label(self.toolbar_style == t, t.label())
                             .clicked()
                         {
-                            self.font_scale = s;
+                            self.toolbar_style = t;
                         }
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("目錄清單").strong());
+                    for l in [
+                        crate::ListStyle::Rail,
+                        crate::ListStyle::Filmstrip,
+                        crate::ListStyle::Drawer,
+                    ] {
+                        if ui
+                            .selectable_label(self.list_style == l, l.label())
+                            .clicked()
+                        {
+                            self.list_style = l;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("縮圖密度").strong());
+                    for d in [crate::Density::S, crate::Density::M, crate::Density::L] {
+                        if ui.selectable_label(self.density == d, d.label()).clicked() {
+                            self.density = d;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("按鈕呈現").strong());
+                    for p in [
+                        crate::Presentation::Icon,
+                        crate::Presentation::IconText,
+                        crate::Presentation::Text,
+                    ] {
+                        if ui
+                            .selectable_label(self.presentation == p, p.label())
+                            .clicked()
+                        {
+                            self.presentation = p;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("字級").strong());
+                    for f in [
+                        crate::FontScale::S,
+                        crate::FontScale::M,
+                        crate::FontScale::L,
+                    ] {
+                        if ui
+                            .selectable_label(self.font_scale == f, format!("{} pt", f.label()))
+                            .clicked()
+                        {
+                            self.font_scale = f;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("目錄清單顯示").strong());
+                    if ui.selectable_label(self.show_list, "顯示").clicked() {
+                        self.show_list = true;
+                    }
+                    if ui.selectable_label(!self.show_list, "隱藏").clicked() {
+                        self.show_list = false;
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                if ui
+                    .button("回復預設（固定頂列／左欄／M／短標籤／14）")
+                    .clicked()
+                {
+                    self.apply_settings(crate::settings::Settings::default());
+                }
             });
         self.settings = open;
     }

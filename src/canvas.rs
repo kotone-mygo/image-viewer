@@ -16,6 +16,7 @@ pub(crate) enum Handle {
     BL,
     L,
     Move,
+    New,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,13 +184,20 @@ impl App {
     // ------------------------------------------------------------ crop
 
     fn crop_interaction(&mut self, resp: &egui::Response, img_rect: Rect) {
-        let draft = screen_rect(img_rect, self.crop_draft);
+        let draft = self.crop_draft.map(|n| screen_rect(img_rect, n));
         if resp.drag_started() {
             if let Some(p) = resp.interact_pointer_pos() {
-                let h = hit_handle(draft, p).unwrap_or(Handle::Move);
+                let handle = match draft {
+                    Some(d) => hit_handle(d, p).unwrap_or(if d.contains(p) {
+                        Handle::Move
+                    } else {
+                        Handle::New
+                    }),
+                    None => Handle::New,
+                };
                 self.crop_drag = Some(CropDrag {
-                    handle: h,
-                    start_rect: draft,
+                    handle,
+                    start_rect: draft.unwrap_or(Rect::from_min_size(p, Vec2::ZERO)),
                     start_pos: p,
                 });
             }
@@ -198,22 +206,45 @@ impl App {
             if resp.dragged() {
                 if let Some(p) = resp.interact_pointer_pos() {
                     let ratio = self.crop_ratio_screen();
-                    let new = apply_handle(
-                        drag.start_rect,
-                        drag.handle,
-                        p - drag.start_pos,
-                        ratio,
-                        img_rect,
-                    );
-                    self.crop_draft = norm_rect(new, img_rect);
+                    if drag.handle == Handle::New {
+                        let mut r = Rect::from_two_pos(drag.start_pos, p);
+                        if let Some(ar) = ratio {
+                            r = force_ratio(r, ar, drag.start_pos);
+                        }
+                        let min = egui::pos2(
+                            r.min.x.clamp(img_rect.min.x, img_rect.max.x),
+                            r.min.y.clamp(img_rect.min.y, img_rect.max.y),
+                        );
+                        let max = egui::pos2(
+                            r.max.x.clamp(img_rect.min.x, img_rect.max.x),
+                            r.max.y.clamp(img_rect.min.y, img_rect.max.y),
+                        );
+                        let r = Rect::from_min_max(min, max);
+                        if r.width() >= 2.0 && r.height() >= 2.0 {
+                            self.crop_draft = Some(norm_rect(r, img_rect));
+                        }
+                    } else {
+                        let new = apply_handle(
+                            drag.start_rect,
+                            drag.handle,
+                            p - drag.start_pos,
+                            ratio,
+                            img_rect,
+                        );
+                        self.crop_draft = Some(norm_rect(new, img_rect));
+                    }
                 }
             }
             if resp.drag_stopped() {
+                // a stray click-drag should not leave a 2px selection behind
+                if let Some(n) = self.crop_draft {
+                    let size = Vec2::new(n.w() * img_rect.width(), n.h() * img_rect.height());
+                    if size.x < 6.0 || size.y < 6.0 {
+                        self.crop_draft = None;
+                    }
+                }
                 self.crop_drag = None;
             }
-        }
-        if resp.hovered() {
-            // no cursor hint: crop handles have no standard cursor in egui
         }
     }
 
@@ -243,7 +274,7 @@ impl App {
             return;
         };
         let target_norm = ratio * dh as f32 / dw.max(1) as f32;
-        let d = self.crop_draft;
+        let Some(d) = self.crop_draft else { return };
         let (w, h) = (d.w().max(0.002), d.h().max(0.002));
         let (nw, nh) = if w / h > target_norm {
             let nw = (h * target_norm).min(1.0);
@@ -256,16 +287,36 @@ impl App {
         let cy = (d.y0 + d.y1) * 0.5;
         let x0 = (cx - nw * 0.5).clamp(0.0, 1.0 - nw);
         let y0 = (cy - nh * 0.5).clamp(0.0, 1.0 - nh);
-        self.crop_draft = NormRect {
+        self.crop_draft = Some(NormRect {
             x0,
             y0,
             x1: x0 + nw,
             y1: y0 + nh,
-        };
+        });
     }
 
     fn paint_crop(&self, painter: &egui::Painter, canvas: Rect, img_rect: Rect) {
-        let r = screen_rect(img_rect, self.crop_draft);
+        let Some(norm) = self.crop_draft else {
+            let font = egui::FontId::proportional(13.0);
+            let galley = painter.layout_no_wrap(
+                "拖曳以選取裁切範圍（Enter 套用、Esc 取消）".to_owned(),
+                font,
+                Color32::WHITE,
+            );
+            let pad = 6.0;
+            let pos = img_rect.center() - galley.size() * 0.5;
+            painter.rect_filled(
+                Rect::from_min_size(
+                    pos - Vec2::splat(pad),
+                    galley.size() + Vec2::splat(pad * 2.0),
+                ),
+                4.0,
+                Color32::from_black_alpha(200),
+            );
+            painter.galley(pos, galley, Color32::WHITE);
+            return;
+        };
+        let r = screen_rect(img_rect, norm);
         let dim = Color32::from_black_alpha(150);
         let strips = [
             Rect::from_min_max(canvas.min, egui::pos2(canvas.max.x, r.min.y)),
@@ -307,8 +358,8 @@ impl App {
         let (w, h) = self.disp_px().unwrap_or((1, 1));
         let label = format!(
             "{} × {}",
-            (self.crop_draft.w() * w as f32).round() as u32,
-            (self.crop_draft.h() * h as f32).round() as u32
+            (norm.w() * w as f32).round() as u32,
+            (norm.h() * h as f32).round() as u32
         );
         let font = egui::FontId::proportional(12.0);
         let galley = painter.layout_no_wrap(label, font.clone(), Color32::WHITE);
@@ -444,7 +495,7 @@ fn enforce_ratio(r: Rect, h: Handle, ar: f32, img: Rect) -> Rect {
             min.y = cy - nh * 0.5;
             max.y = cy + nh * 0.5;
         }
-        Handle::Move => {}
+        Handle::Move | Handle::New => {}
     }
     let mut out = Rect::from_min_max(min, max);
     // keep the rect inside the image; shrink if the ratio pushed it out
@@ -462,6 +513,15 @@ fn enforce_ratio(r: Rect, h: Handle, ar: f32, img: Rect) -> Rect {
         }
     }
     out
+}
+
+fn force_ratio(r: Rect, ar: f32, anchor: Pos2) -> Rect {
+    let w = r.width().max(1.0);
+    let h = r.height().max(1.0);
+    let (w2, h2) = if w / h > ar { (w, w / ar) } else { (h * ar, h) };
+    let sx = if r.center().x >= anchor.x { 1.0 } else { -1.0 };
+    let sy = if r.center().y >= anchor.y { 1.0 } else { -1.0 };
+    Rect::from_two_pos(anchor, egui::pos2(anchor.x + sx * w2, anchor.y + sy * h2))
 }
 
 fn apply_handle(r: Rect, h: Handle, d: Vec2, ratio: Option<f32>, img: Rect) -> Rect {
@@ -491,7 +551,7 @@ fn apply_handle(r: Rect, h: Handle, d: Vec2, ratio: Option<f32>, img: Rect) -> R
             min.x += d.x;
             max.y += d.y;
         }
-        Handle::Move => {}
+        Handle::Move | Handle::New => {}
     }
     let min_sz = 8.0;
     if max.x - min.x < min_sz {
