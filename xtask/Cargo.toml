@@ -1,0 +1,18 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+image-viewer = { path = ".." }
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "bmp",
+    "qoi",
+] }
+png = "0.18"
+gif = "0.14"
+img-parts = "0.4"

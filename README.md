@@ -1,1 +1,51 @@
-# image-viewer
+# 影像檢視器
+
+Linux 優先、個人使用的 Rust 影像檢視器。單一視窗、繁中介面、只假設 sRGB；v1 的實作契約是 [`docs/spec/v1.md`](docs/spec/v1.md)，架構理由見 [`docs/adr/`](docs/adr/)。
+
+## v1 功能
+
+- **格式**：JPEG、PNG／APNG、WebP（含動畫）、GIF、BMP、TIFF（第 1 頁）、ICO、QOI；EXIF Orientation 1–8 以座標映射套用。
+- **瀏覽**：目錄清單（左欄／底部膠卷／抽屜）、自然排序、隱藏檔開關、最近檔案、上／下一張、256 px WebP 縮圖快取。
+- **顯示**：Fit／Actual Size、5%–1600% 縮放、平移、全螢幕、16 px 透明棋盤格、CPU **Pyramid**／512² **Tile**、downlevel texture fallback。
+- **動畫**：GIF／APNG／WebP 自動播放、播放／暫停；沒有 seek、沒有音訊。
+- **編輯**：非破壞性 Rotation／Crop、Undo、會期內 Edit history、未存變更提示。
+- **輸出**：Save As 只寫 JPEG（q90 4:4:4）或 PNG；保留 ICC 與 normalize 後的 EXIF。
+- **外殼**：17 個 Command 全都有滑鼠入口、`?` 覆蓋層、設定持久化、兩種工具列、三種清單位置、三種密度／呈現／字級。
+
+## 需求
+
+- Linux（Wayland 或 X11；WSLg 可用）與 Rust 1.100 以上。
+- v1 的 `cargo build` 只靠 Cargo 與純 Rust 依賴；執行期需要 XDG portal（或 zenity）才能開檔案／另存對話框。
+
+## 建置與執行
+
+```sh
+cargo build --release
+cargo run -- [PATH]        # PATH 是檔案或目錄
+cargo run -- --help
+```
+
+## 個人安裝
+
+```sh
+cargo xtask install        # ~/.local/bin、desktop entry、icon、MIME 預設
+cargo xtask uninstall      # 保留 config／state／縮圖快取
+```
+
+desktop entry 使用安裝後的絕對路徑；MIME 只登錄 v1 真的能開的格式。
+
+## 開發
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo xtask gen-fixtures [DIR] [--all]   # 產生測試影像（--all 含 100 MP）
+cargo xtask bench                        # release；輸出 markdown
+```
+
+測試不需要網路或桌面；GUI 的 smoke test 可在 WSLg 以 `IMAGE_VIEWER_SHOT=<png>` 讓 app 自己截圖（開發用環境變數，不是 CLI 契約）。
+
+## 已知限制
+
+見 spec §2.8、§5.10、§6.5.5 與 [`docs/acceptance-v1.md`](docs/acceptance-v1.md) 的「未驗證」段落。最常遇到的是：Wayland 收不到拖放；WSLg 是軟體 Vulkan，效能數字只當 baseline；無障礙與 IME 有上游 bug；沒有 Redo／Flip；多頁 TIFF 只顯示第 1 頁。

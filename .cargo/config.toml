@@ -1,0 +1,3 @@
+[alias]
+# Bench and install numbers should come from an optimized build (spec §4.5).
+xtask = "run --release --package xtask --"

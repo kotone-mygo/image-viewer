@@ -1,0 +1,72 @@
+# v1 驗收紀錄（2026-12-09）
+
+> 對應 [`docs/spec/v1.md`](spec/v1.md) §8。這份紀錄只描述**這一台機器**上實際跑過的東西；
+> 沒有跑的不寫成通過。
+
+## 環境
+
+- WSL2／WSLg（Ubuntu 26.04.1、x86_64、7.6 GiB、`/dev/dri` 不存在）。
+- GPU：llvmpipe（software Vulkan，`max_texture_dimension_2d = 8192`，downlevel）。
+- Rust 1.100.1；`CARGO_HOME` 在 repo 內（唯讀的 `~/.cargo` 見 `docs/agents/environment.md`）。
+- 沒有原生 Linux 桌面、檔案管理器、`xdg-open`、poppler-utils、GStreamer。
+
+## 自動 gate
+
+| 項目 | 結果 |
+| --- | --- |
+| `cargo fmt --check` | 通過 |
+| `cargo clippy --all-targets -- -D warnings` | 通過 |
+| `cargo test` | 76 tests 通過（58 lib＋2 CLI＋10 decoder＋6 engine） |
+| `cargo build --release` | 通過；不需要系統套件 |
+| 乾淨 checkout 的 `cargo build` | 以本 repo 的 workspace 驗證（依賴全為 Cargo） |
+
+測試涵蓋：Rect 夾邊、Orientation 1–8、Level 選擇、Command 啟用矩陣、自然排序、config 版本／損壞／`.bak`、state 裁剪、縮圖 key、thumbnail cache 路徑、JPEG／PNG／BMP／ICO／QOI／TIFF 解碼、EXIF Orientation、截斷檔、未來格式 `Unavailable`、GIF／APNG／動畫 WebP、16-bit／alpha／1×1、Save As 的旋轉＋裁切像素、JPEG／PNG metadata（ICC、Orientation=1、PixelX/Y、IFD1 斷開）、輸出 mode、tmp 清理、thumbnail lane 與磁碟 cache、目錄過濾與 magic mismatch、Engine fit／tile／frame、worker wake-up、CLI `--help`／`--version`／未知選項。
+
+## 手動 smoke（WSLg，透過 app 自截圖）
+
+實際開過並看過以下畫面：
+
+- 空狀態（無參數）：標題、`開啟檔案`、CLI／Wayland 提示、最近檔案、`開啟資料夾…`；沒有清單。
+- Fit、Actual Size 100%（4000×900 PNG 以 **Tile** 顯示）、26%／82%／1600% 的狀態列比例。
+- 左欄縮圖、底部膠卷、抽屜；S／M／L 密度；短／短＋完整／完整呈現；12／14／16 字級。
+- 緊湊工具列（7＋更多）、完整工具列、動畫時出現 `Pause`。
+- 透明 PNG 的 16 px 棋盤格。
+- EXIF Orientation 6 的 JPEG：顯示尺寸 4×8（來源 8×4），縮圖也轉正。
+- GIF 動畫：播放中、`Pause` 按鈕、2×2 素材置中。
+- 裁切模式：裁切列、比例／X／Y／W／H、選取框、遮罩、把手；套用後狀態列「已裁切」，Save As 產生 200×100 PNG。
+- 設定 modal（含背景遮罩）與 `?` 覆蓋層（17 列＋全域滑鼠規則）。
+- `Unavailable`（JPEG XL）、`Corrupt`（截斷 PNG）、`ResourceLimit`（400 MP）三種 banner；清單 ⚠；狀態列訊息。
+- config 損壞 → `config.toml.bak`＋預設值＋狀態列提示。
+
+沒有在 GUI 實際點過（只做程式碼路徑檢查）：`rfd` 開檔／另存／資料夾對話框、`ConfirmUnsaved`／`ConfirmOverwrite` modal 的滑鼠流程、設定頁即時變更後重啟、30 分鐘 soak、原生 X11 拖放。
+
+## Bench（release，WSLg；不是 release gate）
+
+`cargo xtask bench`，2026-12-09，llvmpipe。8／24／100 MP 為合成 gradient：
+
+| case | pixels | fit ms | tile ms（單一 512²） | thumb ms（24 MP） |
+| --- | --- | --- | --- | --- |
+| 8 MP | 7,998,434 | 35.3 | 4.6 | 23.0 |
+| 24 MP | 24,000,000 | 119.2 | 4.5 | 59.0 |
+| 100 MP | 100,000,000 | 529.3 | 4.7 | 268.9 |
+
+- 24 MP fit 119 ms（target ≤600 ms）、100 MP fit 529 ms（target ≤4 s）、24 MP 縮圖 59 ms（target ≤300 ms）。
+- 這些數字只代表 WSLg／software Vulkan；原生 Linux＋硬體 GPU 的 baseline 仍列 §7.2 #1。
+
+## 未驗證／待原生機
+
+- §8 標 `[原生]` 的 launcher、檔案管理器預設程式、X11 拖放。
+- `rfd` 的 XDG portal／zenity 行為（WSLg 沒有檔案管理器與 portal；失敗會走狀態列提示）。
+- 無障礙、IME、fractional scaling、原生 Wayland session。
+- TIFF YCbCr／CIELab 的 `Unsupported` 實機 fixture（程式碼有分支，但沒有可產生的 fixture）。
+- JPEG CMYK 的顏色準確度（實作採常見的 inverted CMYK 近似）。
+- 10k 檔目錄的首屏、512 MB 縮圖快取 GC 的實測、30 分鐘記憶體 soak。
+- `Saving` 中的關窗延後、`ConfirmUnsaved` 的完整三按鈕流程（僅程式碼審查）。
+
+## 已知取捨
+
+- 抽屜用非 modal 的 egui `Window`（可拖曳標題列、有 `關閉` 與 X），不是無邊框浮板；仍不鎖畫布、不加遮罩。
+- 底部膠卷的檔名疊在縮圖下緣（固定 `density + 40` 高度內），不是縮圖下方另一行。
+- `presentation = full` 在窄視窗會讓固定工具列自動換行、頂列變高；這是 `horizontal_wrapped` 的直接結果。
+- bench 的 tile 數字是單一 tile 的生成時間，不是完整的平移 fps。
+- 契約新增 `SourceMeta.size`、`ThumbReady.size` 與 additive 的 `Engine::set_edits`／`set_wake`／`try_request_frame`；`docs/spec/v1.md` §3.2 已同步。

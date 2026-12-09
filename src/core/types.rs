@@ -1,0 +1,609 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// Monotonic marker bumped whenever the displayed image changes (spec §3.3).
+pub type Generation = u64;
+
+/// Every format the registry knows about, including ones only later stages
+/// decode. The extension whitelist is what keeps non-images out of the list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+pub enum Format {
+    Jpeg,
+    Png,
+    WebP,
+    Gif,
+    Bmp,
+    Tiff,
+    Ico,
+    Qoi,
+    Jxl,
+    Avif,
+    Heic,
+    Pdf,
+    Psd,
+    Svg,
+    Raw,
+    Video,
+    Unknown,
+}
+
+impl Format {
+    pub const ALL: [Format; 17] = [
+        Format::Jpeg,
+        Format::Png,
+        Format::WebP,
+        Format::Gif,
+        Format::Bmp,
+        Format::Tiff,
+        Format::Ico,
+        Format::Qoi,
+        Format::Jxl,
+        Format::Avif,
+        Format::Heic,
+        Format::Pdf,
+        Format::Psd,
+        Format::Svg,
+        Format::Raw,
+        Format::Video,
+        Format::Unknown,
+    ];
+
+    /// Extensions that make an entry a candidate image. The list includes the
+    /// v1.1/v2 formats so the registry can answer `Unavailable` instead of
+    /// hiding the file (spec §4.2).
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Format::Jpeg => &["jpg", "jpeg", "jpe", "jfif"],
+            Format::Png => &["png", "apng"],
+            Format::WebP => &["webp"],
+            Format::Gif => &["gif"],
+            Format::Bmp => &["bmp", "dib"],
+            Format::Tiff => &["tif", "tiff"],
+            Format::Ico => &["ico"],
+            Format::Qoi => &["qoi"],
+            Format::Jxl => &["jxl"],
+            Format::Avif => &["avif"],
+            Format::Heic => &["heic", "heif", "hif"],
+            Format::Pdf => &["pdf"],
+            Format::Psd => &["psd", "psb"],
+            Format::Svg => &["svg", "svgz"],
+            Format::Raw => &[
+                "cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2", "pef", "srw", "raw", "rwl",
+                "kdc", "mrw", "x3f", "3fr", "erf", "mef", "mos", "iiq", "sr2",
+            ],
+            Format::Video => &[
+                "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "wmv", "flv", "ts",
+            ],
+            Format::Unknown => &[],
+        }
+    }
+
+    /// Extension → format through the registry's one whitelist.
+    pub fn from_extension(ext: &str) -> Option<Format> {
+        let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+        Format::ALL
+            .into_iter()
+            .find(|f| f.extensions().contains(&ext.as_str()))
+    }
+
+    pub fn from_path(path: &Path) -> Option<Format> {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .and_then(Format::from_extension)
+    }
+
+    /// Whether a v1 decoder exists in this build.
+    pub fn is_v1(self) -> bool {
+        matches!(
+            self,
+            Format::Jpeg
+                | Format::Png
+                | Format::WebP
+                | Format::Gif
+                | Format::Bmp
+                | Format::Tiff
+                | Format::Ico
+                | Format::Qoi
+        )
+    }
+
+    /// Format name used in banners (spec §5.8).
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Format::Jpeg => "JPEG",
+            Format::Png => "PNG",
+            Format::WebP => "WebP",
+            Format::Gif => "GIF",
+            Format::Bmp => "BMP",
+            Format::Tiff => "TIFF",
+            Format::Ico => "ICO",
+            Format::Qoi => "QOI",
+            Format::Jxl => "JPEG XL",
+            Format::Avif => "AVIF",
+            Format::Heic => "HEIC",
+            Format::Pdf => "PDF",
+            Format::Psd => "PSD",
+            Format::Svg => "SVG",
+            Format::Raw => "RAW",
+            Format::Video => "影片",
+            Format::Unknown => "未知格式",
+        }
+    }
+
+    /// Stage that will add the decoder, for the `Unavailable` banner.
+    pub fn stage_hint(self) -> Option<&'static str> {
+        match self {
+            Format::Jxl | Format::Avif | Format::Pdf | Format::Psd | Format::Svg => Some("v1.1"),
+            Format::Raw => Some("v1.1（預覽）"),
+            Format::Heic | Format::Video => Some("v2"),
+            _ => None,
+        }
+    }
+
+    /// Formats that are an `ImageSource` in v1 and can be edited / saved.
+    pub fn is_editable_source(self) -> bool {
+        self.is_v1()
+    }
+
+    /// Default output extension when the user does not type one (spec §6.5.4).
+    pub fn default_save_extension(self) -> &'static str {
+        match self {
+            Format::Jpeg => "jpg",
+            _ => "png",
+        }
+    }
+}
+
+/// EXIF orientation 1–8 (spec §3.2). `Normal` is 1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Orientation {
+    #[default]
+    Normal,
+    FlipH,
+    Rotate180,
+    FlipV,
+    Transpose,
+    Rotate90,
+    Transverse,
+    Rotate270,
+}
+
+impl Orientation {
+    pub fn from_exif(value: u16) -> Orientation {
+        match value {
+            2 => Orientation::FlipH,
+            3 => Orientation::Rotate180,
+            4 => Orientation::FlipV,
+            5 => Orientation::Transpose,
+            6 => Orientation::Rotate90,
+            7 => Orientation::Transverse,
+            8 => Orientation::Rotate270,
+            _ => Orientation::Normal,
+        }
+    }
+
+    pub fn exif_value(self) -> u16 {
+        match self {
+            Orientation::Normal => 1,
+            Orientation::FlipH => 2,
+            Orientation::Rotate180 => 3,
+            Orientation::FlipV => 4,
+            Orientation::Transpose => 5,
+            Orientation::Rotate90 => 6,
+            Orientation::Transverse => 7,
+            Orientation::Rotate270 => 8,
+        }
+    }
+
+    /// Orientations 5–8 exchange width and height.
+    pub fn swaps_axes(self) -> bool {
+        matches!(
+            self,
+            Orientation::Transpose
+                | Orientation::Rotate90
+                | Orientation::Transverse
+                | Orientation::Rotate270
+        )
+    }
+
+    pub fn apply_to_size(self, size: Size) -> Size {
+        if self.swaps_axes() {
+            Size::new(size.h, size.w)
+        } else {
+            size
+        }
+    }
+
+    /// Map an *oriented* pixel to the stored source pixel. This is the
+    /// coordinate mapping that the pipeline folds into tile / screen maths;
+    /// pixels are never copied just to apply Orientation (spec §3.4).
+    pub fn map_to_source(self, source: Size, x: i64, y: i64) -> (i64, i64) {
+        let w = i64::from(source.w);
+        let h = i64::from(source.h);
+        match self {
+            Orientation::Normal => (x, y),
+            Orientation::FlipH => (w - 1 - x, y),
+            Orientation::Rotate180 => (w - 1 - x, h - 1 - y),
+            Orientation::FlipV => (x, h - 1 - y),
+            Orientation::Transpose => (y, x),
+            Orientation::Rotate90 => (y, h - 1 - x),
+            Orientation::Transverse => (w - 1 - y, h - 1 - x),
+            Orientation::Rotate270 => (w - 1 - y, x),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub struct Size {
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Size {
+    pub const fn new(w: u32, h: u32) -> Size {
+        Size { w, h }
+    }
+
+    pub fn area(self) -> u64 {
+        u64::from(self.w) * u64::from(self.h)
+    }
+
+    pub fn megapixels(self) -> u64 {
+        self.area() / 1_000_000
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    pub const fn new(x: u32, y: u32, w: u32, h: u32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    pub fn full(size: Size) -> Rect {
+        Rect::new(0, 0, size.w, size.h)
+    }
+
+    pub fn right(self) -> u32 {
+        self.x.saturating_add(self.w)
+    }
+
+    pub fn bottom(self) -> u32 {
+        self.y.saturating_add(self.h)
+    }
+
+    pub fn area(self) -> u64 {
+        u64::from(self.w) * u64::from(self.h)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    /// True when this rectangle covers exactly the given image.
+    pub fn is_full(self, size: Size) -> bool {
+        self.x == 0 && self.y == 0 && self.w == size.w && self.h == size.h
+    }
+
+    pub fn contains(self, x: i64, y: i64) -> bool {
+        x >= i64::from(self.x)
+            && y >= i64::from(self.y)
+            && x < i64::from(self.right())
+            && y < i64::from(self.bottom())
+    }
+
+    pub fn intersect(self, other: Rect) -> Option<Rect> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        if x1 <= x0 || y1 <= y0 {
+            None
+        } else {
+            Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+        }
+    }
+
+    /// Clamp the rectangle into `size`, shrinking when it is larger (spec §6.4).
+    pub fn clamped_to(self, size: Size) -> Rect {
+        let w = self.w.clamp(1, size.w.max(1));
+        let h = self.h.clamp(1, size.h.max(1));
+        let x = self.x.min(size.w.saturating_sub(w));
+        let y = self.y.min(size.h.saturating_sub(h));
+        Rect::new(x, y, w, h)
+    }
+
+    /// Clamp an arbitrary drag rectangle (possibly including negative or
+    /// out-of-bounds coordinates) into a non-empty inside-image rectangle.
+    pub fn from_drag(size: Size, x0: i64, y0: i64, x1: i64, y1: i64) -> Rect {
+        let x0 = x0.clamp(0, i64::from(size.w));
+        let y0 = y0.clamp(0, i64::from(size.h));
+        let x1 = x1.clamp(0, i64::from(size.w));
+        let y1 = y1.clamp(0, i64::from(size.h));
+        let x = x0.min(x1) as u32;
+        let y = y0.min(y1) as u32;
+        let w = (x0 - x1).unsigned_abs().max(1) as u32;
+        let h = (y0 - y1).unsigned_abs().max(1) as u32;
+        Rect::new(
+            x,
+            y,
+            w.min(size.w.saturating_sub(x).max(1)),
+            h.min(size.h.saturating_sub(y).max(1)),
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+pub struct TileKey {
+    pub level: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// The fields *are* the cache key inputs (spec §3.5).
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub struct ThumbKey {
+    pub path: PathBuf,
+    pub px: u32,
+    pub mtime: SystemTime,
+    pub size: u64,
+    pub schema: u32,
+}
+
+impl ThumbKey {
+    pub const SCHEMA: u32 = 2;
+    pub const PX: u32 = 256;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DecodeQuality {
+    Fast,
+    #[default]
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Capabilities {
+    /// PDF / SVG / JPEG-DCT can render at a requested size.
+    pub scalable_render: bool,
+    pub animation: bool,
+    pub multi_page: bool,
+    /// Can Edit / Save As (spec §6.5).
+    pub editable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceMeta {
+    pub format: Format,
+    pub frame_count: u32,
+    /// Only populated for Animation sources.
+    pub delays: Vec<Duration>,
+    pub orientation: Orientation,
+    pub icc_profile: Option<Vec<u8>>,
+    pub capabilities: Capabilities,
+    /// Display-independent source size, stored orientation. The UI needs it for
+    /// the status bar and fit maths before the first frame is uploaded.
+    pub size: Size,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderRequest {
+    /// A hint for scalable decoders (`Fast` thumbnails / reduced-IDCT).
+    pub max_dimension: Option<u32>,
+    pub quality: DecodeQuality,
+}
+
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// 8-bit RGBA, sRGB, **source orientation** (spec §3.2 invariant 10).
+    pub rgba8: Vec<u8>,
+    pub orientation: Orientation,
+    pub icc_profile: Option<Arc<[u8]>>,
+    pub delay: Option<Duration>,
+}
+
+impl Frame {
+    pub fn size(&self) -> Size {
+        Size::new(self.width, self.height)
+    }
+}
+
+pub trait ImageSource: Send {
+    fn meta(&self) -> &SourceMeta;
+    fn frame(&mut self, index: u32, req: &RenderRequest) -> Result<Frame, ViewerError>;
+
+    /// Raw EXIF TIFF block, when the decoder has one. Used by Save As
+    /// (spec §6.5.3); it is an additive helper, not part of the required trait.
+    fn raw_exif(&self) -> Option<Arc<[u8]>> {
+        None
+    }
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum ViewerError {
+    #[error("{component} unavailable")]
+    Unavailable {
+        component: &'static str,
+        hint: &'static str,
+    },
+    #[error("unsupported {format:?}: {detail}")]
+    Unsupported { format: Format, detail: String },
+    #[error("corrupt image: {detail}")]
+    Corrupt { detail: String },
+    #[error("resource limit {limit} exceeded: {actual}")]
+    ResourceLimit { limit: &'static str, actual: u64 },
+    #[error("{tool} failed")]
+    External {
+        tool: &'static str,
+        status: Option<i32>,
+        stderr_tail: String,
+    },
+    #[error("io error on {path}: {kind:?}")]
+    Io {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    #[error("internal error: {detail}")]
+    Internal { detail: String },
+}
+
+impl ViewerError {
+    pub fn io(path: impl Into<PathBuf>, err: &std::io::Error) -> ViewerError {
+        ViewerError::Io {
+            path: path.into(),
+            kind: err.kind(),
+        }
+    }
+
+    pub fn corrupt(detail: impl Into<String>) -> ViewerError {
+        ViewerError::Corrupt {
+            detail: detail.into(),
+        }
+    }
+
+    pub fn internal(detail: impl Into<String>) -> ViewerError {
+        ViewerError::Internal {
+            detail: detail.into(),
+        }
+    }
+
+    /// One-line detail for the log; never contains pixels (spec §5.8).
+    pub fn log_line(&self) -> String {
+        match self {
+            ViewerError::Io { path, kind } => {
+                format!("io {:?}: {}", kind, path.display())
+            }
+            ViewerError::Corrupt { detail } => format!("corrupt: {detail}"),
+            ViewerError::Unsupported { format, detail } => {
+                format!("unsupported {}: {detail}", format.display_name())
+            }
+            ViewerError::Unavailable { component, hint } => {
+                format!("unavailable: {component} ({hint})")
+            }
+            ViewerError::ResourceLimit { limit, actual } => {
+                format!("resource limit {limit}: {actual}")
+            }
+            ViewerError::External {
+                tool,
+                status,
+                stderr_tail,
+            } => format!("{tool} failed ({status:?}): {stderr_tail}"),
+            ViewerError::Internal { detail } => format!("internal: {detail}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewRequest {
+    Fit { level: u32, target: Size },
+    Tiles { level: u32, rect: Rect, scale: f32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub path: PathBuf,
+    pub name: String,
+    /// `None` means the extension is a known image extension but the magic
+    /// bytes do not match: the entry stays visible and is marked ⚠.
+    pub format: Option<Format>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveRequest {
+    pub target: PathBuf,
+    pub encode: EncodeOptions,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EncodeOptions {
+    Jpeg,
+    Png,
+}
+
+impl EncodeOptions {
+    pub fn from_path(path: &Path) -> Option<EncodeOptions> {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("jpg" | "jpeg" | "jpe" | "jfif") => Some(EncodeOptions::Jpeg),
+            Some("png" | "apng") => Some(EncodeOptions::Png),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            EncodeOptions::Jpeg => "jpg",
+            EncodeOptions::Png => "png",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Opened {
+        gen: Generation,
+        meta: SourceMeta,
+    },
+    DisplayReady {
+        gen: Generation,
+        pixels: Arc<Vec<u8>>,
+        size: Size,
+    },
+    TileReady {
+        gen: Generation,
+        key: TileKey,
+        pixels: Arc<Vec<u8>>,
+    },
+    FrameReady {
+        gen: Generation,
+        index: u32,
+        pixels: Arc<Vec<u8>>,
+    },
+    ThumbReady {
+        gen: Generation,
+        key: ThumbKey,
+        pixels: Arc<Vec<u8>>,
+        size: Size,
+    },
+    ThumbFailed {
+        gen: Generation,
+        key: ThumbKey,
+        error: ViewerError,
+    },
+    DirScanned {
+        gen: Generation,
+        entries: Vec<DirEntry>,
+    },
+    DirScanFinished {
+        gen: Generation,
+    },
+    Saved {
+        gen: Generation,
+        path: PathBuf,
+    },
+    Failed {
+        gen: Generation,
+        error: ViewerError,
+    },
+    Warning {
+        gen: Generation,
+        code: &'static str,
+    },
+}
