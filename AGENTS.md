@@ -11,3 +11,7 @@ The five canonical triage roles use their default label strings: `needs-triage`,
 ### Domain docs
 
 Single-context: one `GLOSSARY.md` at the repo root plus ADRs in `docs/adr/`. See `docs/agents/domain.md`.
+
+### Environment
+
+WSLg-only, read-only `~/.cargo`, per-call `/tmp`: read `docs/agents/environment.md` before building, running or verifying anything on this machine.
