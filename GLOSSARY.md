@@ -30,6 +30,10 @@ _Avoid_: sheet, slide
 多格 **Frame** 的 **ImageSource**；由 UI 依各格延遲推進，可播放與暫停。與 **Playback** 不同：沒有音訊、沒有 seek。
 _Avoid_: playback, animated video, player
 
+**Still**:
+只有一格、不隨時間推進也不換頁的 **ImageSource**；**Animation**、多頁文件（PDF）與影片 **Playback** 都不是 **Still**。
+_Avoid_: static image, still frame, still image
+
 **Playback**:
 影片的播放工作階段（play／pause／seek／volume）；不是 **ImageSource**，因為它有自己的時鐘與音訊。
 _Avoid_: video source, player
@@ -71,20 +75,32 @@ _Avoid_: backend, view
 ## 編輯
 
 **Edit**:
-會期內對目前 **Frame** 的非破壞性變更，v1 只有 **Rotation** 與 **Crop**；可 **Undo**，另存新檔時才落盤。
+會期內對目前影像的一筆非破壞性幾何變更，v1 只有 **Rotation** 與 **Crop**；依序進入 **Edit history**，**Save As** 時才寫入檔案。
 _Avoid_: change, modification, operation
 
+**Edit history**:
+目前 **Still** 在會期內依序套用的 **Edit** 清單；**Undo** 沿著它往回退。
+_Avoid_: undo stack, op stack, history
+
 **Rotation**:
-把影像轉 90° 整數倍的 **Edit**；與 **Orientation** 不同，它不是中繼資料，另存時才寫入檔案。
+把影像轉 90° 整數倍的 **Edit**；與 **Orientation** 不同，它不是中繼資料，**Save As** 時才寫進像素。
 _Avoid_: orientation, angle, transform
 
 **Crop**:
-框出影像子矩形的 **Edit**；非破壞性，另存時才寫入檔案。
-_Avoid_: trim, cut, selection
+框出影像子矩形的 **Edit**；非破壞性，**Save As** 時才寫進像素。
+_Avoid_: trim, cut, crop box
+
+**Selection**:
+裁切模式中尚未套用的矩形；套用後才成為 **Crop**。
+_Avoid_: crop box, marquee, rect
 
 **Undo**:
-把最近一筆 **Edit** 從目前畫面復原；範圍限於本會期，不含檔案本身的歷史。
+把最近一筆 **Edit** 從目前畫面復原；範圍限於本會期的 **Edit history**，不含檔案本身的歷史。
 _Avoid_: revert, rollback
+
+**Save As**:
+把目前 **Still** 的 **Edit history** 寫成新檔案的動作；v1 只輸出 JPEG 或 PNG，是唯一會寫出影像檔的指令。
+_Avoid_: save, export, 儲存, 存檔
 
 ## 依賴
 
