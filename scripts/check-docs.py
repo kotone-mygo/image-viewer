@@ -263,6 +263,7 @@ def check_branch_paths(path: str, lines: list[str]) -> None:
             for token in TICKED_RE.findall(line)
             if "/" in token
             and token not in branches
+            and not token.startswith(".")
             and not token.endswith("/")
             and not re.search(r"[*{}<>=$:]", token)
         ]
