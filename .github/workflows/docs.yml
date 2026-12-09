@@ -1,0 +1,16 @@
+name: docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Branch-path checks read prototype/* and research/* refs.
+          fetch-depth: 0
+      - run: python3 scripts/check-docs.py
