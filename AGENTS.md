@@ -1,3 +1,8 @@
+## Layout
+
+- The v1 implementation contract is `docs/spec/v1.md`; tickets cite its sections as `§4.6`.
+- `research/*` and `prototype/*` branches may have a working copy under `.worktrees/` (`git worktree list`); `.worktrees/ui-prototype` is `prototype/ui-layout`. Read files from that checkout.
+
 ## Agent skills
 
 ### Issue tracker
