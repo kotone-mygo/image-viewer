@@ -24,9 +24,11 @@ export CARGO_HOME="$PWD/.worktrees/_scratch/cargo-home"
 
 Each bash call gets its own `/tmp`, and the file tools (`read`/`write`/`edit`) see a different one, so a path written in one bash call is gone in the next. Keep every artifact under the repo: `.worktrees/_scratch/` for scratch files and screenshots, `target/` for build output. Never hand a file between bash and the file tools through `/tmp`.
 
-## Missing native tools
+## Native tools
 
-`pdftoppm`/`pdfinfo`, `ffmpeg`, `gst-launch-1.0`, ImageMagick, libheif and GStreamer are not installed; the probe reports the current set. v1 needs none of them. The PDF path (v1.1, ADR-0003) needs `poppler-utils` installed first, and the v1.1/v2 media paths cannot be exercised here until their dependencies are.
+`poppler-utils 26.01.0` (`/usr/bin/pdftoppm`, `/usr/bin/pdfinfo`) and `nasm 3.01` are installed (2026-12-10); the PDF path can be exercised, and the default AVIF build has its assembler. `nasm` is **build-time only**: `cargo build --no-default-features` works without it (AVIF becomes `Unavailable`).
+
+Still missing: `ffmpeg`, `gst-launch-1.0`, ImageMagick, libheif and GStreamer. v1/v1.1 need none of them; the v2 media paths cannot be exercised here until their dependencies are.
 
 ## Rust version
 

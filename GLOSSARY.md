@@ -23,7 +23,7 @@ _Avoid_: image, bitmap, picture
 _Avoid_: rotation, angle, transform
 
 **Page**:
-多頁文件中的一格；由 **ImageSource** 依請求尺寸 render 出來，而不是隨時間播放。
+多頁文件（PDF、多頁 TIFF）中的一格；由 **ImageSource** 依請求尺寸 render 出來，而不是隨時間播放。
 _Avoid_: sheet, slide
 
 **Animation**:

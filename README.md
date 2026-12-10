@@ -1,6 +1,13 @@
 # 影像檢視器
 
-Linux 優先、個人使用的 Rust 影像檢視器。單一視窗、繁中介面、只假設 sRGB；v1 的實作契約是 [`docs/spec/v1.md`](docs/spec/v1.md)，架構理由見 [`docs/adr/`](docs/adr/)。
+Linux 優先、個人使用的 Rust 影像檢視器。單一視窗、繁中介面、只假設 sRGB；v1 的實作契約是 [`docs/spec/v1.md`](docs/spec/v1.md)，v1.1 的 delta 規格是 [`docs/spec/v1.1.md`](docs/spec/v1.1.md)，架構理由見 [`docs/adr/`](docs/adr/)。
+
+## v1.1（規劃）
+
+v1.1 的 delta 規格見 [`docs/spec/v1.1.md`](docs/spec/v1.1.md)：PDF 與多頁 TIFF 換頁、JPEG XL、AVIF、PSD、SVG、RAW 預覽（全部唯讀）。**目前 main 仍是 v1**；實作完成後再把功能清單移上來。
+
+- 執行期新增 `poppler-utils`（PDF）；x86／x86_64 建置期需要 `nasm`（AVIF 的 `rav1d` asm）。
+- 預設 build 仍不連結任何執行期 C 函式庫；`cargo build --no-default-features` 可在沒有 nasm 時建置（AVIF／PSD／RAW 變 `Unavailable`）。
 
 ## v1 功能
 
