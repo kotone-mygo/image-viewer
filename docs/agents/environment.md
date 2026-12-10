@@ -41,7 +41,8 @@ The repository uses the sha256 object format (`git rev-parse --show-object-forma
 Windows 只做**測試建置**（ADR-0005）：不是支援平台，只是把手邊這台 Windows 11（26200、x64）主機當驗證用桌面，補 WSLg 的缺口（軟體 Vulkan、收不到拖放、沒有原生檔案對話框）。
 
 - 目標與工具：`scripts/env-probe.sh` 的 `win-target`、`x86_64-w64-mingw32-gcc`、`x86_64-w64-mingw32-strip`、`win-mount` 幾行就是真相，不要抄數字。這台機器**不需要** Windows 端的 Rust；要走原生 MSVC 得先請人裝 rustup（`~/.rustup` 唯讀，這裡裝不了），而且 repo 在 ext4，Windows 只能經 9p 讀。
-- 建置與交付：`cargo xtask windows`（另有 `--debug`、`--no-copy`、`--run`、`--out DIR`）。它建 release、`strip`、用 `wslpath` 加 PowerShell 從 `\\wsl.localhost` 複製到 `D:\dev\image-viewer`。記得先 `export CARGO_HOME=…`（見上）與 `CARGO_TARGET_DIR` 指到 repo 內。
+- 建置與交付：`cargo xtask windows`（另有 `--no-copy`、`--out DIR`）。它建 release、`strip`、用 `wslpath` 加 PowerShell 從 `\\wsl.localhost` 複製到 `D:\dev\image-viewer`。記得先 `export CARGO_HOME=…`（見上）與 `CARGO_TARGET_DIR` 指到 repo 內。
+- 交付前先關掉正在跑的檢視器：Windows 會鎖住執行中的 exe，`Copy-Item` 失敗但舊檔還在，看起來像成功。`xtask windows` 現在用複製後的檔案大小比對，失敗就明講。
 - `/mnt/c`、`/mnt/d` 是 9p **唯讀**掛載：WSL 不能寫進 Windows 磁碟，只能讀（讀日誌正好夠用）。交付一律由 Windows 端拉檔。
 - 狀態在 `D:\temp\image-viewer\`：`config\config.toml`、`state\state.toml`、`state\log\latest.log`、`cache\thumbnails`。整個目錄刪掉就是重置。
 - 啟動與看證據：`powershell.exe -NoProfile -Command "Start-Process 'D:\dev\image-viewer\image-viewer.exe'"`；`Get-Process image-viewer | Select MainWindowTitle` 確認有視窗；日誌在 `/mnt/d/temp/image-viewer/state/log/latest.log`（WSL 可讀）。adapter 事實是日誌裡的 `wgpu adapter` 行。

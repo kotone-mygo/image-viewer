@@ -600,7 +600,9 @@ fn copy_to_windows(exe: &Path, out: &str) -> Result<String, Box<dyn std::error::
     let script = format!(
         "New-Item -ItemType Directory -Force -Path '{out}' | Out-Null; \
          Copy-Item -LiteralPath '{unc}' -Destination '{dest}' -Force; \
-         if (Test-Path -LiteralPath '{dest}') {{ 'copied' }} else {{ 'missing' }}"
+         $src = (Get-Item -LiteralPath '{unc}').Length; \
+         $dst = (Get-Item -LiteralPath '{dest}').Length; \
+         if ($src -eq $dst) {{ 'copied ' + $dst }} else {{ 'mismatch ' + $dst + ' of ' + $src }}"
     );
     let copied = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &script])
@@ -608,7 +610,11 @@ fn copy_to_windows(exe: &Path, out: &str) -> Result<String, Box<dyn std::error::
         .map_err(|_| "找不到 powershell.exe：這不是 WSL，改用 --no-copy 自己複製")?;
     let stdout = String::from_utf8_lossy(&copied.stdout);
     if !stdout.contains("copied") {
-        return Err(format!("複製到 {dest} 失敗：{}", stdout.trim()).into());
+        return Err(format!(
+            "複製到 {dest} 失敗（{}）：Windows 上正在執行這個 exe 時檔案會被鎖住，先關掉再跑",
+            stdout.trim()
+        )
+        .into());
     }
     Ok(dest)
 }
