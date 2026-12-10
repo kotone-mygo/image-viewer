@@ -57,4 +57,17 @@ Windows 只做**測試建置**（ADR-0005）：不是支援平台，只是把手
 
 ## Seeing the window
 
-The agent cannot see the WSLg window, so the app has to photograph itself. eframe exposes `egui::Context::request_screenshot`; save a PNG under `.worktrees/_scratch/shots/` and read it with `read_image`. Capture one region at a time at the size you need; each full-window image is expensive to read.
+The agent cannot see the WSLg window, so the app photographs itself. A debug-only harness (`src/app/capture.rs`; the release build has none) screenshots the viewport and closes:
+
+Export the two variables from "Cargo is read-only" first — `cargo shot` is a plain `cargo run` under the alias, so the outer cargo hits the same read-only paths.
+
+```sh
+cargo shot --view fit --image PATH                   # empty state when PATH is omitted
+cargo shot --view actual --image PATH                # 100 %; zoom2 is 200 %
+cargo shot --view crop --image PATH --crop x,y,w,h   # x,y,w,h in image pixels
+cargo shot --view settings                           # also help
+cargo shot --image PATH --config FILE                # seed config.toml (list position, density, …)
+cargo shot --image PATH --dump-layout                # print geometry instead of guessing
+```
+
+The PNG lands in `.worktrees/_scratch/shots/<view>.png` (`--name` overrides it); read it with `read_image`. Every run starts from a clean XDG root under `.worktrees/_scratch/shot/`, so settings and recent files do not leak between shots, and the capture waits for the first rendered frame (up to ~10 s), so a failed load shoots the error screen. `cargo shot` runs xtask unoptimised and shares the debug artifacts; `cargo xtask shot` is the same tool through the release alias, about 40 s slower after an app edit. Capture one region at a time at the size you need; each full-window image is expensive to read.

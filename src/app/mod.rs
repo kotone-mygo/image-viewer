@@ -3,5 +3,8 @@
 mod engine;
 mod viewer;
 
+#[cfg(debug_assertions)]
+pub(crate) mod capture;
+
 pub use engine::{EditState, Engine};
 pub use viewer::{run, ViewerApp};

@@ -1,5 +1,6 @@
-//! Development tasks: `cargo xtask install|uninstall|bench|gen-fixtures|windows`.
+//! Development tasks: `cargo xtask install|uninstall|bench|gen-fixtures|windows|shot`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -26,6 +27,7 @@ fn main() {
         Some("uninstall") => uninstall(),
         Some("bench") => bench(),
         Some("windows") => windows_test_build(&args[1..]),
+        Some("shot") => shot(&args[1..]),
         Some("gen-fixtures") | Some("fixtures") => {
             let dir = args
                 .get(1)
@@ -36,7 +38,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "用法：cargo xtask <install|uninstall|bench|gen-fixtures [DIR] [--all]|windows [--no-copy] [--out DIR]>"
+                "用法：cargo xtask <install|uninstall|bench|gen-fixtures [DIR] [--all]|windows [--no-copy] [--out DIR]|shot [--view V] [--image PATH] [--config FILE] [--crop x,y,w,h] [--out DIR] [--name N] [--dump-layout]>"
             );
             std::process::exit(2);
         }
@@ -623,6 +625,199 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1))
         .cloned()
+}
+
+// ------------------------------------------------------------------- shot
+
+const SHOT_VIEWS: &[&str] = &["fit", "actual", "zoom2", "crop", "settings", "help"];
+const SHOT_TIMEOUT_SECS: u32 = 60;
+
+/// `cargo xtask shot`: screenshot the debug build's viewport to a PNG.
+fn shot(args: &[String]) -> DynResult {
+    let view = flag_value(args, "--view").unwrap_or_else(|| "fit".to_owned());
+    if !SHOT_VIEWS.contains(&view.as_str()) {
+        return Err(format!("未知 --view {view}；可用 {}", SHOT_VIEWS.join(" / ")).into());
+    }
+    let crop = flag_value(args, "--crop");
+    let dump = args.iter().any(|arg| arg == "--dump-layout");
+    let image = flag_value(args, "--image").map(PathBuf::from);
+    if let Some(path) = &image {
+        if !path.exists() {
+            return Err(format!("找不到影像 {}", path.display()).into());
+        }
+    }
+    if let Some(rect) = &crop {
+        if view != "crop" {
+            return Err("--crop 只在 --view crop 下有意義".into());
+        }
+        if parse_crop(rect).is_none() {
+            return Err(format!("--crop {rect:?} 格式應為 x,y,w,h（w、h > 0）").into());
+        }
+    }
+    if view == "crop" && image.is_none() {
+        return Err("--view crop 需要 --image".into());
+    }
+    let config = flag_value(args, "--config").map(PathBuf::from);
+    if let Some(path) = &config {
+        if !path.is_file() {
+            return Err(format!("找不到 config {}", path.display()).into());
+        }
+    }
+    let mut name = flag_value(args, "--name").unwrap_or_else(|| view.clone());
+    if !name.ends_with(".png") {
+        name.push_str(".png");
+    }
+    let out = flag_value(args, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| scratch_dir().join("shots"));
+    fs::create_dir_all(&out)?;
+
+    // A throwaway XDG root per run keeps screenshots reproducible; --config
+    // seeds the settings that change layout (list position, density, …).
+    let root = scratch_dir().join("shot");
+    let _ = fs::remove_dir_all(&root);
+    let config_home = root.join("config");
+    let state_home = root.join("state");
+    let cache_home = root.join("cache");
+    fs::create_dir_all(config_home.join("image-viewer"))?;
+    fs::create_dir_all(&state_home)?;
+    fs::create_dir_all(&cache_home)?;
+    if let Some(source) = &config {
+        fs::copy(source, config_home.join("image-viewer/config.toml"))?;
+    }
+
+    let (cargo_home, target_dir) = shot_cargo_env();
+    println!(
+        "建置 debug image-viewer…（target {}）",
+        target_dir.display()
+    );
+    let build = Command::new(env!("CARGO"))
+        .args(["build", "--quiet", "--bin", "image-viewer"])
+        .current_dir(repo_root())
+        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .status()?;
+    if !build.success() {
+        return Err("cargo build 失敗".into());
+    }
+    let bin = target_dir
+        .join("debug")
+        .join(format!("image-viewer{}", std::env::consts::EXE_SUFFIX));
+    if !bin.is_file() {
+        return Err(format!("找不到 {}", bin.display()).into());
+    }
+
+    let shot_path = out.join(&name);
+    let _ = fs::remove_file(&shot_path);
+    // `timeout` keeps a hung window from blocking the session; the debug
+    // harness closes itself after the screenshot.
+    let mut command = if Command::new("timeout").arg("--version").output().is_ok() {
+        let mut command = Command::new("timeout");
+        command.arg(SHOT_TIMEOUT_SECS.to_string()).arg(&bin);
+        command
+    } else {
+        Command::new(&bin)
+    };
+    command
+        .env("IMAGE_VIEWER_SHOT", &shot_path)
+        .env("IMAGE_VIEWER_START_VIEW", &view)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_STATE_HOME", &state_home)
+        .env("XDG_CACHE_HOME", &cache_home);
+    if let Some(rect) = &crop {
+        command.env("IMAGE_VIEWER_CROP_RECT", rect);
+    }
+    if dump {
+        command.env("IMAGE_VIEWER_DUMP_LAYOUT", "1");
+    }
+    if let Some(image) = &image {
+        command.arg(image);
+    }
+
+    let output = command.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for line in stderr.lines() {
+        if line.starts_with("layout:") || line.starts_with("shot ") {
+            println!("{line}");
+        }
+    }
+    let written = fs::metadata(&shot_path).map(|meta| meta.len()).unwrap_or(0);
+    if !output.status.success() || written == 0 {
+        println!("exit: {}", output.status);
+        for line in stderr.lines().take(40) {
+            println!("stderr: {line}");
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines().take(10) {
+            println!("stdout: {line}");
+        }
+        let log = state_home.join("image-viewer/log/latest.log");
+        if let Ok(text) = fs::read_to_string(&log) {
+            for line in text.lines().rev().take(15).collect::<Vec<_>>().iter().rev() {
+                println!("log: {line}");
+            }
+        }
+        return Err(format!("沒有產生 {}", shot_path.display()).into());
+    }
+    let shown = shot_path
+        .strip_prefix(repo_root())
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| shot_path.display().to_string());
+    println!("shot: {shown} ({written} bytes)");
+    Ok(())
+}
+
+/// Cargo needs both variables inside the repo: `~/.cargo` is read-only and the
+/// harness presets a read-only `CARGO_TARGET_DIR` (docs/agents/environment.md).
+fn shot_cargo_env() -> (PathBuf, PathBuf) {
+    let scratch = scratch_dir();
+    let default_home = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".cargo"))
+        .unwrap_or_default();
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or(default_home);
+    let cargo_home = if writable_dir(&cargo_home) {
+        cargo_home
+    } else {
+        scratch.join("cargo-home")
+    };
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| writable_dir(dir))
+        .unwrap_or_else(|| scratch.join("target-shared"));
+    (cargo_home, target_dir)
+}
+
+fn writable_dir(dir: &Path) -> bool {
+    let mut probe = dir.to_path_buf();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) => probe = parent.to_path_buf(),
+            None => return false,
+        }
+    }
+    let file = probe.join(format!(".xtask-probe-{}", std::process::id()));
+    match fs::File::create(&file) {
+        Ok(_) => {
+            let _ = fs::remove_file(&file);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn parse_crop(value: &str) -> Option<(u32, u32, u32, u32)> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    let [x, y, w, h] = parts.as_slice() else {
+        return None;
+    };
+    let rect = (
+        x.parse().ok()?,
+        y.parse().ok()?,
+        w.parse().ok()?,
+        h.parse().ok()?,
+    );
+    (rect.2 > 0 && rect.3 > 0).then_some(rect)
 }
 
 // ------------------------------------------------------------------ bench

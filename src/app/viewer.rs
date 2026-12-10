@@ -12,6 +12,8 @@ use egui::{
     StrokeKind, Vec2,
 };
 
+#[cfg(debug_assertions)]
+use super::capture;
 use super::engine::Engine;
 use crate::core::{
     display_size, Command, CommandContext, Edit, EditHistory, EncodeOptions, Event, Format,
@@ -274,6 +276,9 @@ pub struct ViewerApp {
     toolbar_height: f32,
     log_path: PathBuf,
     cache_path: PathBuf,
+
+    #[cfg(debug_assertions)]
+    capture: Option<capture::State>,
 }
 
 impl ViewerApp {
@@ -370,6 +375,8 @@ impl ViewerApp {
             toolbar_height: 36.0,
             log_path,
             cache_path,
+            #[cfg(debug_assertions)]
+            capture: None,
         };
         app.applied_font = app.config.ui.font_size;
         app.engine.set_show_hidden(app.config.ui.show_hidden);
@@ -377,6 +384,8 @@ impl ViewerApp {
             let ctx = cc.egui_ctx.clone();
             app.engine.set_wake(move || ctx.request_repaint());
         }
+        #[cfg(debug_assertions)]
+        let has_initial = initial.is_some();
         if let Some(path) = initial {
             app.selected = Some(path.clone());
             if path.is_dir() {
@@ -385,10 +394,100 @@ impl ViewerApp {
                 app.begin_open(path);
             }
         }
+        #[cfg(debug_assertions)]
+        {
+            app.capture = capture::State::from_env(has_initial);
+            app.capture_startup();
+        }
         app
     }
 
     // -------------------------------------------------------------- lifecycle
+
+    #[cfg(debug_assertions)]
+    fn capture_startup(&mut self) {
+        let Some(view) = self.capture.as_ref().map(|capture| capture.config().view) else {
+            return;
+        };
+        match view {
+            capture::View::Actual => self.zoom = Zoom::Custom(1.0),
+            capture::View::Zoom2 => self.zoom = Zoom::Custom(2.0),
+            capture::View::Settings => self.modal = Some(Modal::Settings),
+            capture::View::Help => self.modal = Some(Modal::Help),
+            capture::View::Fit | capture::View::Crop => {}
+        }
+    }
+
+    /// Enter crop mode once the image is available; `--view crop` only draws
+    /// the crop UI after the source opens.
+    #[cfg(debug_assertions)]
+    fn capture_prepare(&mut self) {
+        let Some(display) = self.display_size() else {
+            return;
+        };
+        let Some(rect) = self
+            .capture
+            .as_mut()
+            .and_then(|capture| capture.pending_crop(display))
+        else {
+            return;
+        };
+        self.enter_crop();
+        if let (Some(rect), Some(crop)) = (rect, self.crop.as_mut()) {
+            crop.rect = Some(rect);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn capture_after_draw(&mut self, ctx: &egui::Context) {
+        // Meta arrives before pixels: wait for the fit texture or the first
+        // tiles, so the shot shows the picture rather than a checkerboard.
+        let image_ready = self.display_tex.is_some() || !self.tiles.is_empty();
+        let action = self
+            .capture
+            .as_mut()
+            .and_then(|capture| capture.advance(ctx, image_ready));
+        match action {
+            Some(capture::Action::Shot) => {
+                if let Some(path) = self
+                    .capture
+                    .as_ref()
+                    .map(|capture| capture.config().out.clone())
+                {
+                    capture::save(ctx, path);
+                }
+            }
+            Some(capture::Action::Dump) => eprintln!("layout: {}", self.capture_layout()),
+            Some(capture::Action::Close) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            None => {}
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn capture_layout(&self) -> String {
+        let canvas = self.canvas_rect;
+        let view = self
+            .capture
+            .as_ref()
+            .map(|capture| capture.config().view.name())
+            .unwrap_or("?");
+        let window = self
+            .last_canvas
+            .map(|size| format!("{}x{}", size.w, size.h))
+            .unwrap_or_else(|| "?".to_owned());
+        let display = self
+            .display_size()
+            .map(|size| format!("{}x{}", size.w, size.h))
+            .unwrap_or_else(|| "none".to_owned());
+        format!(
+            "view={view} window={window} canvas={:.0}x{:.0} toolbar={:.0} display={display} entries={} mode={:?}",
+            canvas.width(),
+            canvas.height(),
+            self.toolbar_height,
+            self.entries.len(),
+            self.mode()
+        )
+    }
 
     fn update_window_title(&mut self, ctx: &egui::Context) {
         let title = match (&self.source, self.meta.is_some()) {
@@ -3381,9 +3480,14 @@ impl eframe::App for ViewerApp {
             self.finish_close(&ctx);
         }
 
+        #[cfg(debug_assertions)]
+        self.capture_prepare();
+
         self.draw(ui);
         self.maybe_prefetch(&ctx, now);
         self.tick_persistence(now);
+        #[cfg(debug_assertions)]
+        self.capture_after_draw(&ctx);
         self.request_repaint(&ctx);
     }
 }

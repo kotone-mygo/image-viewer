@@ -24,7 +24,7 @@
 
 測試涵蓋：Rect 夾邊、Orientation 1–8、Level 選擇、Command 啟用矩陣、自然排序、config 版本／損壞／`.bak`／`short_full`、state 裁剪、log 輪替、縮圖 key、thumbnail cache 路徑、JPEG／PNG／BMP／ICO／QOI／TIFF 解碼、EXIF Orientation、截斷檔、>375 MP 的 pre-decode gate、未來格式 `Unavailable`、GIF／APNG／動畫 WebP、16-bit／alpha／1×1、Save As 的旋轉＋裁切像素、JPEG／PNG metadata（ICC、Orientation=1、PixelX/Y、IFD1 斷開）、輸出 mode、tmp 清理、thumbnail lane 與磁碟 cache、目錄過濾與 magic mismatch、Engine fit／tile／frame／prefetch／wake-up／scan 序號、CLI `--help`／`--version`／未知選項。
 
-## 手動 smoke（WSLg；驗證時使用暫時的 app 自截圖 hook，該 hook 不在最終 build）
+## 手動 smoke（WSLg；當時用暫時的自截圖 hook，現在的等價工具是 `cargo shot`）
 
 實際開過並看過以下畫面：
 

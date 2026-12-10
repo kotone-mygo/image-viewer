@@ -1,3 +1,7 @@
 [alias]
 # Bench and install numbers should come from an optimized build (spec §4.5).
 xtask = "run --release --package xtask --"
+# `cargo shot` runs xtask unoptimised so it shares the debug artifacts the
+# capture itself is built from; `cargo xtask shot` works but rebuilds the
+# release library after every app change.
+shot = "run --package xtask -- shot"

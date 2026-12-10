@@ -46,11 +46,12 @@ desktop entry 使用安裝後的絕對路徑；MIME 只登錄 v1 真的能開的
 ```sh
 scripts/check.sh                          # fmt＋clippy＋test＋文件檢查（spec §8.1 的 gate）
 scripts/check.sh --fast                   # 只跑 fmt 與文件檢查（pre-commit 用）
+cargo shot --view fit --image PATH        # 截圖到 .worktrees/_scratch/shots/（debug-only）
 cargo xtask gen-fixtures [DIR] [--all]   # 產生測試影像（--all 含 100 MP）
 cargo xtask bench                        # release；輸出 markdown
 ```
 
-測試不需要網路或桌面；GUI 的 smoke test 在驗證期間用暫時的 app 自截圖 hook 完成，該 hook 不在最終 build，也不是 CLI／環境變數契約。
+測試不需要網路或桌面。GUI 的截圖驗證用 `cargo shot`（`src/app/capture.rs`，只在 debug build 編譯，環境變數不是使用者契約；細節見 [`docs/agents/environment.md`](docs/agents/environment.md)）。
 
 ## 已知限制
 
