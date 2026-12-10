@@ -12,11 +12,14 @@ WSL2 with WSLg: windows are WSLg surfaces served through its Wayland and X11 soc
 
 ## Cargo is read-only
 
-`~/.cargo` is read-only under the file sandbox. Cargo fails with `Read-only file system (os error 30)` until `CARGO_HOME` points inside the repo:
+`~/.cargo` is read-only under the file sandbox, and the harness presets `CARGO_TARGET_DIR` to a read-only cache (`~/.cache/<profile>-target`). Cargo fails with `Read-only file system (os error 30)` on `CARGO_HOME`, or on `.cargo-build-lock` when the target dir is the problem, until both point inside the repo:
 
 ```sh
 export CARGO_HOME="$PWD/.worktrees/_scratch/cargo-home"
+export CARGO_TARGET_DIR="$PWD/.worktrees/_scratch/target-shared"
 ```
+
+`scripts/check.sh` sets both exports itself whenever the current value is unusable, so the gate runs in a fresh session without them.
 
 `.worktrees/_scratch/` also holds the shared build cache (`target-shared`), the CARGO_HOME registry with unpacked crate sources (`cargo-home/registry/src/`) and a few hand-extracted crates (`crates/`). It is local, git-ignored and expensive to rebuild: check an API against the unpacked source instead of guessing, and treat a missing directory as a cold build.
 
@@ -43,7 +46,7 @@ The repository uses the sha256 object format (`git rev-parse --show-object-forma
 Windows 只做**測試建置**（ADR-0005）：不是支援平台，只是把手邊這台 Windows 11（26200、x64）主機當驗證用桌面，補 WSLg 的缺口（軟體 Vulkan、收不到拖放、沒有原生檔案對話框）。
 
 - 目標與工具：`scripts/env-probe.sh` 的 `win-target`、`x86_64-w64-mingw32-gcc`、`x86_64-w64-mingw32-strip`、`win-mount` 幾行就是真相，不要抄數字。這台機器**不需要** Windows 端的 Rust；要走原生 MSVC 得先請人裝 rustup（`~/.rustup` 唯讀，這裡裝不了），而且 repo 在 ext4，Windows 只能經 9p 讀。
-- 建置與交付：`cargo xtask windows`（另有 `--no-copy`、`--out DIR`）。它建 release、`strip`、用 `wslpath` 加 PowerShell 從 `\\wsl.localhost` 複製到 `D:\dev\image-viewer`。記得先 `export CARGO_HOME=…`（見上）與 `CARGO_TARGET_DIR` 指到 repo 內。
+- 建置與交付：`cargo xtask windows`（另有 `--no-copy`、`--out DIR`）。它建 release、`strip`、用 `wslpath` 加 PowerShell 從 `\\wsl.localhost` 複製到 `D:\dev\image-viewer`。兩個 cargo 環境變數見「Cargo is read-only」。
 - 交付前先關掉正在跑的檢視器：Windows 會鎖住執行中的 exe，`Copy-Item` 失敗但舊檔還在，看起來像成功。`xtask windows` 現在用複製後的檔案大小比對，失敗就明講。
 - `/mnt/c`、`/mnt/d` 是 9p **唯讀**掛載：WSL 不能寫進 Windows 磁碟，只能讀（讀日誌正好夠用）。交付一律由 Windows 端拉檔。
 - 狀態在 `D:\temp\image-viewer\`：`config\config.toml`、`state\state.toml`、`state\log\latest.log`、`cache\thumbnails`。整個目錄刪掉就是重置。

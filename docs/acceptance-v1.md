@@ -20,6 +20,8 @@
 | `cargo build --release` | 通過；不需要系統套件 |
 | 乾淨 checkout 的 `cargo build` | 以本 repo 的 workspace 驗證（依賴全為 Cargo） |
 
+> v1 驗收時這三項是手動指令；自 2026-12-10 起改由 `scripts/check.sh` 一次執行。舊指令的 `--all-targets` 沒帶 `--workspace`，`xtask` 因此不在 gate 內，現在補上了。
+
 測試涵蓋：Rect 夾邊、Orientation 1–8、Level 選擇、Command 啟用矩陣、自然排序、config 版本／損壞／`.bak`／`short_full`、state 裁剪、log 輪替、縮圖 key、thumbnail cache 路徑、JPEG／PNG／BMP／ICO／QOI／TIFF 解碼、EXIF Orientation、截斷檔、>375 MP 的 pre-decode gate、未來格式 `Unavailable`、GIF／APNG／動畫 WebP、16-bit／alpha／1×1、Save As 的旋轉＋裁切像素、JPEG／PNG metadata（ICC、Orientation=1、PixelX/Y、IFD1 斷開）、輸出 mode、tmp 清理、thumbnail lane 與磁碟 cache、目錄過濾與 magic mismatch、Engine fit／tile／frame／prefetch／wake-up／scan 序號、CLI `--help`／`--version`／未知選項。
 
 ## 手動 smoke（WSLg；驗證時使用暫時的 app 自截圖 hook，該 hook 不在最終 build）

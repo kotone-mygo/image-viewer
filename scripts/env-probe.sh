@@ -10,6 +10,11 @@ home=${HOME:-/root}
 
 have() { command -v "$1" >/dev/null 2>&1 && echo present || echo missing; }
 size() { [ -e "$1" ] && du -sh "$1" 2>/dev/null | cut -f1 || echo absent; }
+dir_writable() {
+  local dir=$1
+  while [ ! -e "$dir" ] && [ "$dir" != / ]; do dir=$(dirname "$dir"); done
+  [ -w "$dir" ]
+}
 
 printf '# env-probe %s\n' "$(date -Iseconds)"
 printf 'repo:        %s\n' "$repo"
@@ -41,6 +46,13 @@ if [ -d "$home/.cargo" ] && touch "$home/.cargo/.probe.$$" 2>/dev/null; then
   printf 'cargo-home:  %s writable\n' "$home/.cargo"
 else
   printf 'cargo-home:  %s read-only -> CARGO_HOME=%s\n' "$home/.cargo" "$scratch/cargo-home"
+fi
+# The harness presets CARGO_TARGET_DIR, and that cache can be read-only too.
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  if dir_writable "$CARGO_TARGET_DIR"; then state=writable; else state="read-only -> $scratch/target-shared"; fi
+  printf 'target-dir:  %s %s\n' "$CARGO_TARGET_DIR" "$state"
+else
+  printf 'target-dir:  unset (cargo uses target/)\n'
 fi
 printf 'scratch:     %s (%s); cargo-home %s; target-shared %s; crates %s\n' \
   "$scratch" "$(size "$scratch")" \

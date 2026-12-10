@@ -17,11 +17,13 @@ import sys
 import urllib.parse
 
 CANONICAL_REPO = ("kotone-mygo", "image-viewer")
-SPEC = "docs/spec/v1.md"
+SPECS = ("docs/spec/v1.md", "docs/spec/v1.1.md")
 VENDORED = ".agents/"
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 SECTION_RE = re.compile(r"§\s*(\d+(?:\.\d+)*)")
+REF_ID_RE = re.compile(r"§\s*(\d+(?:\.\d+)*)\s*#\s*(\d+)")
+ID_RE = re.compile(r"(?:\d+|R\d+)")
 REPO_URL_RE = re.compile(
     r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/image-viewer(?![\w-])",
     re.IGNORECASE,
@@ -179,10 +181,14 @@ def check_section_refs(path: str, lines: list[str], known: set[str]) -> None:
     for number, line in prose(lines):
         for ref in SECTION_RE.findall(line):
             if ref not in known:
-                error(path, number, f"section reference §{ref} has no matching heading in {SPEC}")
+                error(
+                    path,
+                    number,
+                    f"section reference §{ref} has no matching heading in the spec files",
+                )
 
 
-def check_tables(path: str, lines: list[str]) -> None:
+def fenced_lines(lines: list[str]) -> list[bool]:
     fenced = [False] * len(lines)
     fence = None
     for index, line in enumerate(lines):
@@ -195,41 +201,116 @@ def check_tables(path: str, lines: list[str]) -> None:
         if stripped.startswith("```") or stripped.startswith("~~~"):
             fenced[index] = True
             fence = stripped[:3]
+    return fenced
+
+
+def table_rows(lines: list[str], fenced: list[bool]):
+    """Yield (header index, body row indices) for every Markdown table."""
     index = 0
     while index < len(lines):
-        if not fenced[index] and "|" in lines[index]:
-            header = split_cells(lines[index])
-            if (
-                index + 1 < len(lines)
-                and not fenced[index + 1]
-                and is_delimiters(split_cells(lines[index + 1]))
+        if (
+            not fenced[index]
+            and "|" in lines[index]
+            and index + 1 < len(lines)
+            and not fenced[index + 1]
+            and is_delimiters(split_cells(lines[index + 1]))
+        ):
+            rows = []
+            row = index + 2
+            while (
+                row < len(lines)
+                and not fenced[row]
+                and lines[row].strip()
+                and "|" in lines[row]
             ):
-                width = len(header)
-                delimiter = split_cells(lines[index + 1])
-                if len(delimiter) != width:
-                    error(
-                        path,
-                        index + 2,
-                        f"table delimiter has {len(delimiter)} columns, header has {width}",
-                    )
-                row = index + 2
-                while (
-                    row < len(lines)
-                    and not fenced[row]
-                    and lines[row].strip()
-                    and "|" in lines[row]
-                ):
-                    cells = split_cells(lines[row])
-                    if len(cells) != width:
-                        error(
-                            path,
-                            row + 1,
-                            f"table row has {len(cells)} columns, header has {width}",
-                        )
-                    row += 1
-                index = row
-                continue
+                rows.append(row)
+                row += 1
+            yield index, rows
+            index = row
+            continue
         index += 1
+
+
+def section_at(lines: list[str]) -> list[str | None]:
+    """Section number of the nearest numbered heading at or before each line."""
+    current = None
+    heading_at: dict[int, str] = {}
+    for number, line in prose(lines):
+        match = re.match(r"^#{1,6}\s+(\d+(?:\.\d+)*)[.\s]", line)
+        if match:
+            heading_at[number - 1] = match.group(1)
+    out: list[str | None] = []
+    for index in range(len(lines)):
+        if index in heading_at:
+            current = heading_at[index]
+        out.append(current)
+    return out
+
+
+def check_tables(path: str, lines: list[str]) -> None:
+    fenced = fenced_lines(lines)
+    for header, rows in table_rows(lines, fenced):
+        width = len(split_cells(lines[header]))
+        delimiter = split_cells(lines[header + 1])
+        if len(delimiter) != width:
+            error(
+                path,
+                header + 2,
+                f"table delimiter has {len(delimiter)} columns, header has {width}",
+            )
+        for row in rows:
+            cells = split_cells(lines[row])
+            if len(cells) != width:
+                error(
+                    path,
+                    row + 1,
+                    f"table row has {len(cells)} columns, header has {width}",
+                )
+
+
+def check_table_ids(
+    path: str, lines: list[str], ids_by_section: dict[str, set[int]]
+) -> None:
+    """Reject repeated numeric/R ids inside a table, and index ids by section."""
+    fenced = fenced_lines(lines)
+    sections = section_at(lines)
+    for header, rows in table_rows(lines, fenced):
+        seen: dict[str, int] = {}
+        for row in rows:
+            cells = split_cells(lines[row])
+            if not cells or not ID_RE.fullmatch(cells[0]):
+                continue
+            ident = cells[0]
+            if ident in seen:
+                error(
+                    path,
+                    row + 1,
+                    f"table id {ident!r} repeats row {seen[ident] + 1}",
+                )
+            else:
+                seen[ident] = row
+        section = sections[header]
+        if section is not None:
+            ids_by_section.setdefault(section, set()).update(
+                int(ident) for ident in seen if ident.isdigit()
+            )
+
+
+def check_id_refs(
+    path: str, lines: list[str], ids_by_section: dict[str, set[int]]
+) -> None:
+    """`§7.2 #3` must name a row of that section's table, when it has one."""
+    for number, line in prose(lines):
+        for section, ident in REF_ID_RE.findall(line):
+            known = ids_by_section.get(section)
+            if known is None:
+                continue
+            if int(ident) not in known:
+                error(
+                    path,
+                    number,
+                    f"§{section} #{ident} has no matching table id in that section",
+                )
 
 
 def check_repo_urls(path: str, lines: list[str]) -> None:
@@ -303,21 +384,26 @@ def main() -> int:
     docs = [p for p in tracked if not p.startswith(VENDORED)]
 
     known_sections: set[str] = set()
-    if SPEC in docs:
-        for _, line in prose(read(SPEC)):
+    for spec in SPECS:
+        if spec not in docs:
+            error(spec, None, "spec file is missing; section references cannot be checked")
+            continue
+        for _, line in prose(read(spec)):
             match = re.match(r"^#{1,6}\s+(\d+(?:\.\d+)*)[.\s]", line)
             if match:
                 known_sections.add(match.group(1))
-    else:
-        error(SPEC, None, "spec file is missing; section references cannot be checked")
 
+    ids_by_section: dict[str, set[int]] = {}
     for path in docs:
         lines = read(path)
         check_links(path, lines)
         check_section_refs(path, lines, known_sections)
         check_tables(path, lines)
+        check_table_ids(path, lines, ids_by_section)
         check_repo_urls(path, lines)
         check_branch_paths(path, lines)
+    for path in docs:
+        check_id_refs(path, read(path), ids_by_section)
     check_tracked_artifacts()
 
     for message in warnings:

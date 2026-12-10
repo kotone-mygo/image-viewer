@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Run scripts/check-docs.py before committing.
+# Run the fast gates before committing: formatting and docs. The full gate
+# (clippy and tests) is `scripts/check.sh`, worth running before a push.
 # Enable once per clone: git config core.hooksPath .githooks
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-exec python3 scripts/check-docs.py
+exec scripts/check.sh --fast

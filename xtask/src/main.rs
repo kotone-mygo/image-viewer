@@ -155,13 +155,12 @@ fn set_default_mime(mime: &str) -> bool {
         Ok(status) if status.success() => return true,
         Ok(_) | Err(_) => {}
     }
-    match Command::new("xdg-mime")
-        .args(["default", "image-viewer.desktop", mime])
-        .status()
-    {
-        Ok(status) if status.success() => true,
-        _ => false,
-    }
+    matches!(
+        Command::new("xdg-mime")
+            .args(["default", "image-viewer.desktop", mime])
+            .status(),
+        Ok(status) if status.success()
+    )
 }
 
 fn desktop_quote(path: &Path) -> String {

@@ -17,13 +17,10 @@
 
 | 項目 | 結果 |
 | --- | --- |
-| `cargo fmt --check` | 待執行 |
-| `cargo clippy --all-targets -- -D warnings` | 待執行 |
-| `cargo test`（含 v1 回歸） | 待執行 |
+| `scripts/check.sh`（fmt、clippy `--workspace`、test、文件檢查） | 待執行 |
 | 預設 build（`avif`／`psd`／`raw` 開；需 nasm） | 待執行 |
 | `--no-default-features`（AVIF／PSD／RAW → `Unavailable`） | 待執行 |
 | `cargo xtask bench`（v1.1 案例） | 待執行 |
-| `docs` 檢查（`python3 scripts/check-docs.py`） | 待執行 |
 
 ## 功能 matrix（WSLg）
 
