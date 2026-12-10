@@ -1,4 +1,4 @@
-//! Development tasks: `cargo xtask install|uninstall|bench|gen-fixtures`.
+//! Development tasks: `cargo xtask install|uninstall|bench|gen-fixtures|windows`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,6 +25,7 @@ fn main() {
         Some("install") => install(),
         Some("uninstall") => uninstall(),
         Some("bench") => bench(),
+        Some("windows") => windows(&args[1..]),
         Some("gen-fixtures") | Some("fixtures") => {
             let dir = args
                 .get(1)
@@ -34,7 +35,9 @@ fn main() {
             gen_fixtures(&dir, all)
         }
         _ => {
-            eprintln!("用法：cargo xtask <install|uninstall|bench|gen-fixtures [DIR] [--all]>");
+            eprintln!(
+                "用法：cargo xtask <install|uninstall|bench|gen-fixtures [DIR] [--all]|windows [--debug] [--no-copy] [--run] [--out DIR]>"
+            );
             std::process::exit(2);
         }
     };
@@ -503,6 +506,141 @@ fn save_animated_webp(path: &Path) -> DynResult {
     Ok(())
 }
 
+// -------------------------------------------------------- windows test build
+
+const WINDOWS_TARGET: &str = "x86_64-pc-windows-gnu";
+const MINGW_STRIP: &str = "x86_64-w64-mingw32-strip";
+/// Where the test build lands on the Windows host (ADR-0005).
+const WINDOWS_OUT: &str = r"D:\dev\image-viewer";
+
+/// Build the Windows test build and, on WSL, copy it to the Windows host.
+///
+/// The exe is a **test build**, not a second supported platform: it keeps its
+/// state under `D:\temp\image-viewer` and ships no installer (ADR-0005).
+fn windows(args: &[String]) -> DynResult {
+    let debug = args.iter().any(|a| a == "--debug");
+    let run = args.iter().any(|a| a == "--run");
+    let no_copy = args.iter().any(|a| a == "--no-copy");
+    let out = flag_value(args, "--out").unwrap_or_else(|| WINDOWS_OUT.to_owned());
+    let profile = if debug { "debug" } else { "release" };
+
+    if let Ok(output) = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+    {
+        let installed = String::from_utf8_lossy(&output.stdout);
+        if !installed.lines().any(|line| line.trim() == WINDOWS_TARGET) {
+            return Err(
+                format!("缺少 {WINDOWS_TARGET}：先 rustup target add {WINDOWS_TARGET}").into(),
+            );
+        }
+    }
+    if !debug {
+        Command::new(MINGW_STRIP)
+            .arg("--version")
+            .output()
+            .map_err(|_| format!("找不到 {MINGW_STRIP}：先安裝 binutils-mingw-w64"))?;
+    }
+
+    println!("建置 {WINDOWS_TARGET}（{profile}）…");
+    let mut build = Command::new(env!("CARGO"));
+    build
+        .args([
+            "build",
+            "--package",
+            "image-viewer",
+            "--target",
+            WINDOWS_TARGET,
+        ])
+        .current_dir(repo_root());
+    if !debug {
+        build.arg("--release");
+    }
+    if !build.status()?.success() {
+        return Err("cargo build 失敗".into());
+    }
+
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("target"));
+    let exe = target_dir
+        .join(WINDOWS_TARGET)
+        .join(profile)
+        .join("image-viewer.exe");
+    if !exe.exists() {
+        return Err(format!("找不到 {}", exe.display()).into());
+    }
+    let before = std::fs::metadata(&exe)?.len();
+    if !debug && !Command::new(MINGW_STRIP).arg(&exe).status()?.success() {
+        return Err("strip 失敗".into());
+    }
+    let after = std::fs::metadata(&exe)?.len();
+    println!(
+        "exe：{}（{:.1} MB{}）",
+        exe.display(),
+        after as f64 / (1024.0 * 1024.0),
+        if debug {
+            String::new()
+        } else {
+            format!("，strip 前 {:.1} MB", before as f64 / (1024.0 * 1024.0))
+        }
+    );
+
+    if no_copy {
+        println!("--no-copy：exe 留在上面的路徑");
+        return Ok(());
+    }
+    let dest = copy_to_windows(&exe, &out)?;
+    println!("已放到 {dest}");
+    if run {
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("Start-Process -FilePath '{dest}'"),
+            ])
+            .status()?;
+        println!("已在 Windows 啟動；狀態留在 D:\\temp\\image-viewer");
+    }
+    Ok(())
+}
+
+/// Copy through the Windows side: `/mnt/c` and `/mnt/d` are read-only mounts
+/// inside WSL, so the file travels over the `\\\\wsl.localhost` share instead.
+fn copy_to_windows(exe: &Path, out: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let unc = Command::new("wslpath")
+        .arg("-w")
+        .arg(exe)
+        .output()
+        .map_err(|_| "找不到 wslpath：這不是 WSL，改用 --no-copy 自己複製")?;
+    if !unc.status.success() {
+        return Err("wslpath -w 失敗：這不是 WSL，改用 --no-copy 自己複製".into());
+    }
+    let unc = String::from_utf8(unc.stdout)?.trim().to_owned();
+    let dest = format!("{out}\\image-viewer.exe");
+    let script = format!(
+        "New-Item -ItemType Directory -Force -Path '{out}' | Out-Null; \
+         Copy-Item -LiteralPath '{unc}' -Destination '{dest}' -Force; \
+         if (Test-Path -LiteralPath '{dest}') {{ 'copied' }} else {{ 'missing' }}"
+    );
+    let copied = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .map_err(|_| "找不到 powershell.exe：這不是 WSL，改用 --no-copy 自己複製")?;
+    let stdout = String::from_utf8_lossy(&copied.stdout);
+    if !stdout.contains("copied") {
+        return Err(format!("複製到 {dest} 失敗：{}", stdout.trim()).into());
+    }
+    Ok(dest)
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == flag)
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+}
+
 // ------------------------------------------------------------------ bench
 
 fn bench() -> DynResult {
@@ -515,11 +653,16 @@ fn bench() -> DynResult {
         std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into())
     );
     println!("- adapter texture limit: 8192 (eframe default; CPU-only bench)");
-    if let Some(cpu) = cpu_model() {
-        println!("- cpu: {cpu}");
-    }
-    if let Some(ram) = mem_total() {
-        println!("- ram: {} GiB", ram / 1024 / 1024);
+    // `/proc` is a Linux interface. A Windows process started from a WSL
+    // directory resolves `/proc/...` through the `\\wsl.localhost` share and
+    // would report WSL's CPU and memory as if they were the host's.
+    if cfg!(unix) {
+        if let Some(cpu) = cpu_model() {
+            println!("- cpu: {cpu}");
+        }
+        if let Some(ram) = mem_total() {
+            println!("- ram: {} GiB", ram / 1024 / 1024);
+        }
     }
     println!("\n| case | pixels | fit ms | tile ms | thumb ms |");
     println!("| --- | --- | --- | --- | --- |");

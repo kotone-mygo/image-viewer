@@ -1377,6 +1377,9 @@ fn add_metadata(
     }
 }
 
+/// Mode to preserve when overwriting an existing file. Unix keeps the source
+/// file's mode; the Windows test build has no mode to preserve (ADR-0005).
+#[cfg(unix)]
 fn output_mode(target: &Path, source: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(target)
@@ -1385,8 +1388,12 @@ fn output_mode(target: &Path, source: &Path) -> Option<u32> {
     Some(meta.permissions().mode() & 0o7777)
 }
 
+#[cfg(not(unix))]
+fn output_mode(_target: &Path, _source: &Path) -> Option<u32> {
+    None
+}
+
 fn write_output(target: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), ViewerError> {
-    use std::os::unix::fs::PermissionsExt;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| ViewerError::Io {
         path: target.to_path_buf(),
@@ -1404,9 +1411,7 @@ fn write_output(target: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), Vi
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        if let Some(mode) = mode {
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
+        set_output_mode(&file, mode)?;
         drop(file);
         std::fs::rename(&tmp, target)
     })();
@@ -1420,6 +1425,20 @@ fn write_output(target: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), Vi
             })
         }
     }
+}
+
+#[cfg(unix)]
+fn set_output_mode(file: &std::fs::File, mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(mode) = mode {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_output_mode(_file: &std::fs::File, _mode: Option<u32>) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn error_kind(error: &std::io::Error) -> std::io::ErrorKind {

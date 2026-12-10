@@ -26,24 +26,6 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn from_env() -> Paths {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let xdg = |name: &str, fallback: &str| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| home.join(fallback))
-        };
-        Paths {
-            config_dir: xdg("XDG_CONFIG_HOME", ".config").join("image-viewer"),
-            state_dir: xdg("XDG_STATE_HOME", ".local/state").join("image-viewer"),
-            cache_dir: xdg("XDG_CACHE_HOME", ".cache").join("image-viewer"),
-            home,
-        }
-    }
-
     pub fn test(root: &Path) -> Paths {
         Paths {
             config_dir: root.join("config/image-viewer"),
@@ -75,6 +57,54 @@ impl Paths {
 
     pub fn thumbnail_dir(&self) -> PathBuf {
         self.cache_dir.join("thumbnails").join("v1")
+    }
+}
+
+#[cfg(not(windows))]
+impl Paths {
+    pub fn from_env() -> Paths {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let xdg = |name: &str, fallback: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| home.join(fallback))
+        };
+        Paths {
+            config_dir: xdg("XDG_CONFIG_HOME", ".config").join("image-viewer"),
+            state_dir: xdg("XDG_STATE_HOME", ".local/state").join("image-viewer"),
+            cache_dir: xdg("XDG_CACHE_HOME", ".cache").join("image-viewer"),
+            home,
+        }
+    }
+}
+
+/// The Windows test build keeps every file it writes under one visible root so
+/// a test run leaves nothing in the real profile and can be deleted wholesale
+/// (ADR-0005). Deliberately not a platform convention: this is a test build,
+/// not a second supported platform.
+#[cfg(windows)]
+const WINDOWS_TEST_ROOT: &str = r"D:\temp\image-viewer";
+
+#[cfg(windows)]
+impl Paths {
+    pub fn from_env() -> Paths {
+        windows_test_paths(Path::new(WINDOWS_TEST_ROOT))
+    }
+}
+
+/// Test-build layout: `config`, `state` and `cache` under one root, with the
+/// root's parent as the directory dialogs open in (ADR-0005). Split out from
+/// `from_env` so the layout stays checkable on any host.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_test_paths(root: &Path) -> Paths {
+    Paths {
+        config_dir: root.join("config"),
+        state_dir: root.join("state"),
+        cache_dir: root.join("cache"),
+        home: root.parent().unwrap_or(root).to_path_buf(),
     }
 }
 
@@ -504,6 +534,23 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_test_build_keeps_state_under_one_root() {
+        let root = Path::new("/scratch/image-viewer");
+        let paths = windows_test_paths(root);
+        assert_eq!(paths.config_dir.parent(), Some(root));
+        assert_eq!(paths.state_dir.parent(), Some(root));
+        assert_eq!(paths.cache_dir.parent(), Some(root));
+        assert_eq!(paths.config_dir.file_name().unwrap(), "config");
+        assert_eq!(paths.state_dir.file_name().unwrap(), "state");
+        assert_eq!(paths.cache_dir.file_name().unwrap(), "cache");
+        assert_eq!(
+            paths.home,
+            root.parent().unwrap(),
+            "dialogs open above the state root"
+        );
+    }
 
     #[test]
     fn config_roundtrip() {

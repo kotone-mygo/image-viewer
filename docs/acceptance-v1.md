@@ -55,6 +55,20 @@
 - Animation 512² fit：0.12 ms/幀 CPU 渲染（不含 UI 時鐘或 decode I/O）。
 - 這些數字只代表 WSLg／software Vulkan；原生 Linux＋硬體 GPU 的 baseline 仍列 §7.2 #1。
 
+## Windows 測試建置（2026-12-10；不是 release gate）
+
+Windows 11 26200（x64）、Intel Iris Xe（i5-1235U）。exe 由 `x86_64-pc-windows-gnu` 交叉編譯、`strip` 後 **31.0 MB**，`cargo xtask windows` 放到 `D:\dev\image-viewer\image-viewer.exe`（ADR-0005）。
+
+| 項目 | 結果 |
+| --- | --- |
+| 啟動、視窗 | 有視窗：`oriented-6.jpg — 影像檢視器`，`Responding=True` |
+| adapter | 預設 Vulkan：Intel(R) Iris(R) Xe Graphics、`texture_limit=8192`；`WGPU_BACKEND=dx12` 也拿到同一顆、8192（不是 WSLg 的 downlevel 2048） |
+| 開檔 | `oriented-6.jpg` 解碼成功（8×4、1 frame）；`gradient-8mp.png` 可顯示 |
+| 狀態路徑 | `D:\temp\image-viewer\config`、`state`；日誌 `state\log\latest.log` |
+| bench（CPU-only，release） | 8 MP fit 23.6 ms；24 MP 86.8／縮圖 41.0；100 MP 237.1／縮圖 178.2；Actual Size 100 MP 24.7 fps（42 tiles/幀） |
+
+沒有在 Windows 上實際點過：`rfd` 原生開檔／另存對話框、拖放、全螢幕、DPI 縮放、動畫播放、Crop／Save As 流程、隱藏檔開關（Windows 上只認 dotfile）。這些留給下一次手動 smoke，也記在 spec §7.2 #19。
+
 ## 未驗證／待原生機
 
 - §8 標 `[原生]` 的 launcher、檔案管理器預設程式、X11 拖放。

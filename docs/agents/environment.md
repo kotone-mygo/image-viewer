@@ -36,6 +36,19 @@ Each bash call gets its own `/tmp`, and the file tools (`read`/`write`/`edit`) s
 
 The repository uses the sha256 object format (`git rev-parse --show-object-format`). `actions/checkout` initialises a sha1 repository and the job dies with `mismatched algorithms: client sha1; server sha256`, so `.github/workflows/docs.yml` clones with plain `git clone` and then fetches all branch heads for the branch-path check.
 
+## Windows 測試建置
+
+Windows 只做**測試建置**（ADR-0005）：不是支援平台，只是把手邊這台 Windows 11（26200、x64）主機當驗證用桌面，補 WSLg 的缺口（軟體 Vulkan、收不到拖放、沒有原生檔案對話框）。
+
+- 目標：`x86_64-pc-windows-gnu` 已安裝，連結器是 `/usr/bin/x86_64-w64-mingw32-gcc`，`strip` 由 `binutils-mingw-w64` 提供。這台機器**不需要** Windows 端的 Rust；要走原生 MSVC 得先請人裝 rustup（`~/.rustup` 唯讀，這裡裝不了），而且 repo 在 ext4，Windows 只能經 9p 讀。
+- 建置與交付：`cargo xtask windows`（另有 `--debug`、`--no-copy`、`--run`、`--out DIR`）。它建 release、`strip`、用 `wslpath` 加 PowerShell 從 `\\wsl.localhost` 複製到 `D:\dev\image-viewer`。記得先 `export CARGO_HOME=…`（見上）與 `CARGO_TARGET_DIR` 指到 repo 內。
+- `/mnt/c`、`/mnt/d` 是 9p **唯讀**掛載：WSL 不能寫進 Windows 磁碟，只能讀（讀日誌正好夠用）。交付一律由 Windows 端拉檔。
+- 狀態在 `D:\temp\image-viewer\`：`config\config.toml`、`state\state.toml`、`state\log\latest.log`、`cache\thumbnails`。整個目錄刪掉就是重置。
+- 啟動與看證據：`powershell.exe -NoProfile -Command "Start-Process 'D:\dev\image-viewer\image-viewer.exe'"`；`Get-Process image-viewer | Select MainWindowTitle` 確認有視窗；日誌在 `/mnt/d/temp/image-viewer/state/log/latest.log`（WSL 可讀）。adapter 事實是日誌裡的 `wgpu adapter` 行。
+- exe 帶主控台黑框是預期的（CUI，沒有 `windows_subsystem`）；`--help` 與 panic 訊息因此看得到。
+- Bench：`cargo build --release --package xtask --target x86_64-pc-windows-gnu` 產生 `xtask.exe`，再在 Windows 上跑 `bench`。它讀 `/proc`，所以 `cpu`／`ram` 兩行會缺席；`bench` 本來就是 CPU-only。
+- 陷阱：從 WSL 目錄啟動 Windows 程式時，它的工作目錄是 `\\wsl.localhost\…`，任何 `/proc/…` 路徑都會被解析到 **WSL 的** `/proc`（9p 有把它暴露出來）。所以 `xtask.exe bench` 要 `Set-Location D:\…` 再跑，否則會把 WSL 的 RAM（7 GiB）印成主機的；`bench` 現在只在 `cfg!(unix)` 下讀 `/proc`。
+
 ## Seeing the window
 
 The agent cannot see the WSLg window, so the app has to photograph itself. eframe exposes `egui::Context::request_screenshot`; save a PNG under `.worktrees/_scratch/shots/` and read it with `read_image`. Capture one region at a time at the size you need; each full-window image is expensive to read.
