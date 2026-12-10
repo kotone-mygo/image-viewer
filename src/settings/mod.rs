@@ -22,6 +22,9 @@ pub struct Paths {
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
+    /// Directory dialogs open in and the default **Save As** target sits in.
+    /// The Windows test build points it at `D:\temp`, the parent of its state
+    /// root (ADR-0005), so it is not always the user's home directory.
     pub home: PathBuf,
 }
 

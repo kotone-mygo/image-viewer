@@ -62,12 +62,12 @@ Windows 11 26200（x64）、Intel Iris Xe（i5-1235U）。exe 由 `x86_64-pc-win
 | 項目 | 結果 |
 | --- | --- |
 | 啟動、視窗 | 有視窗：`oriented-6.jpg — 影像檢視器`，`Responding=True` |
-| adapter | 預設 Vulkan：Intel(R) Iris(R) Xe Graphics、`texture_limit=8192`；`WGPU_BACKEND=dx12` 也拿到同一顆、8192（不是 WSLg 的 downlevel 2048） |
+| adapter | 預設 Vulkan：Intel(R) Iris(R) Xe Graphics、`texture_limit=8192`；`WGPU_BACKEND=dx12` 也拿到同一顆、8192（不是 WSLg 的 downlevel 2048）。8192 代表這一輪**沒有**觸發 **Tile** fallback，那條路徑仍只有 WSLg 的證據 |
 | 開檔 | `oriented-6.jpg` 解碼成功（8×4、1 frame）；`gradient-8mp.png` 可顯示 |
-| 狀態路徑 | `D:\temp\image-viewer\config`、`state`；日誌 `state\log\latest.log` |
+| 狀態路徑 | `D:\temp\image-viewer\state\state.toml` 與 `cache\` 已實際寫出（日誌 `state\log\latest.log`）；`config\config.toml` 只在改設定後才會出現，這一輪沒改，所以沒看到 |
 | bench（CPU-only，release） | 8 MP fit 23.6 ms；24 MP 86.8／縮圖 41.0；100 MP 237.1／縮圖 178.2；Actual Size 100 MP 24.7 fps（42 tiles/幀） |
 
-沒有在 Windows 上實際點過：`rfd` 原生開檔／另存對話框、拖放、全螢幕、DPI 縮放、動畫播放、Crop／Save As 流程、隱藏檔開關（Windows 上只認 dotfile）。這些留給下一次手動 smoke，也記在 spec §7.2 #19。
+沒有在 Windows 上實際點過：`rfd` 原生開檔／另存對話框、拖放、全螢幕、DPI 縮放、動畫播放、Crop／Save As 流程、隱藏檔開關（Windows 上只認 dotfile）。這些留給下一次手動 smoke，也記在 spec §7.2 #22。`--help` 的繁中輸出在預設 CP950 主控台會亂碼，`chcp 65001` 之後正常（已驗證）。
 
 ## 未驗證／待原生機
 

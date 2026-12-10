@@ -19,6 +19,22 @@ printf 'display:     DISPLAY=%s WAYLAND_DISPLAY=%s\n' "${DISPLAY:-}" "${WAYLAND_
 printf 'gpu:         /dev/dri %s\n' "$([ -d /dev/dri ] && echo present || echo absent)"
 printf 'rust:        %s; %s\n' "$(rustc --version 2>/dev/null || echo 'rustc missing')" "$(cargo --version 2>/dev/null || echo 'cargo missing')"
 
+# Windows test build (ADR-0005): the cross target, the mingw tools, and
+# whether WSL can write the Windows disks at all.
+if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
+  win_target=installed
+else
+  win_target=missing
+fi
+printf 'win-target:  x86_64-pc-windows-gnu %s\n' "$win_target"
+printf 'tool:        %-24s %s\n' x86_64-w64-mingw32-gcc "$(have x86_64-w64-mingw32-gcc)"
+printf 'tool:        %-24s %s\n' x86_64-w64-mingw32-strip "$(have x86_64-w64-mingw32-strip)"
+for mount in /mnt/c /mnt/d; do
+  [ -d "$mount" ] || continue
+  if [ -w "$mount" ]; then state=writable; else state=read-only; fi
+  printf 'win-mount:   %-24s %s\n' "$mount" "$state"
+done
+
 # ~/.cargo may be a read-only mount: probe with a real write, not a mode bit.
 if [ -d "$home/.cargo" ] && touch "$home/.cargo/.probe.$$" 2>/dev/null; then
   rm -f "$home/.cargo/.probe.$$"

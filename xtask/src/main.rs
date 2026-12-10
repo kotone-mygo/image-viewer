@@ -25,7 +25,7 @@ fn main() {
         Some("install") => install(),
         Some("uninstall") => uninstall(),
         Some("bench") => bench(),
-        Some("windows") => windows(&args[1..]),
+        Some("windows") => windows_test_build(&args[1..]),
         Some("gen-fixtures") | Some("fixtures") => {
             let dir = args
                 .get(1)
@@ -36,7 +36,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "用法：cargo xtask <install|uninstall|bench|gen-fixtures [DIR] [--all]|windows [--debug] [--no-copy] [--run] [--out DIR]>"
+                "用法：cargo xtask <install|uninstall|bench|gen-fixtures [DIR] [--all]|windows [--no-copy] [--out DIR]>"
             );
             std::process::exit(2);
         }
@@ -517,12 +517,9 @@ const WINDOWS_OUT: &str = r"D:\dev\image-viewer";
 ///
 /// The exe is a **test build**, not a second supported platform: it keeps its
 /// state under `D:\temp\image-viewer` and ships no installer (ADR-0005).
-fn windows(args: &[String]) -> DynResult {
-    let debug = args.iter().any(|a| a == "--debug");
-    let run = args.iter().any(|a| a == "--run");
+fn windows_test_build(args: &[String]) -> DynResult {
     let no_copy = args.iter().any(|a| a == "--no-copy");
     let out = flag_value(args, "--out").unwrap_or_else(|| WINDOWS_OUT.to_owned());
-    let profile = if debug { "debug" } else { "release" };
 
     if let Ok(output) = Command::new("rustup")
         .args(["target", "list", "--installed"])
@@ -535,28 +532,24 @@ fn windows(args: &[String]) -> DynResult {
             );
         }
     }
-    if !debug {
-        Command::new(MINGW_STRIP)
-            .arg("--version")
-            .output()
-            .map_err(|_| format!("找不到 {MINGW_STRIP}：先安裝 binutils-mingw-w64"))?;
-    }
+    Command::new(MINGW_STRIP)
+        .arg("--version")
+        .output()
+        .map_err(|_| format!("找不到 {MINGW_STRIP}：先安裝 binutils-mingw-w64"))?;
 
-    println!("建置 {WINDOWS_TARGET}（{profile}）…");
-    let mut build = Command::new(env!("CARGO"));
-    build
+    println!("建置 {WINDOWS_TARGET}（release）…");
+    let build = Command::new(env!("CARGO"))
         .args([
             "build",
+            "--release",
             "--package",
             "image-viewer",
             "--target",
             WINDOWS_TARGET,
         ])
-        .current_dir(repo_root());
-    if !debug {
-        build.arg("--release");
-    }
-    if !build.status()?.success() {
+        .current_dir(repo_root())
+        .status()?;
+    if !build.success() {
         return Err("cargo build 失敗".into());
     }
 
@@ -565,25 +558,21 @@ fn windows(args: &[String]) -> DynResult {
         .unwrap_or_else(|| repo_root().join("target"));
     let exe = target_dir
         .join(WINDOWS_TARGET)
-        .join(profile)
+        .join("release")
         .join("image-viewer.exe");
     if !exe.exists() {
         return Err(format!("找不到 {}", exe.display()).into());
     }
     let before = std::fs::metadata(&exe)?.len();
-    if !debug && !Command::new(MINGW_STRIP).arg(&exe).status()?.success() {
+    if !Command::new(MINGW_STRIP).arg(&exe).status()?.success() {
         return Err("strip 失敗".into());
     }
     let after = std::fs::metadata(&exe)?.len();
     println!(
-        "exe：{}（{:.1} MB{}）",
+        "exe：{}（strip {:.1} → {:.1} MB）",
         exe.display(),
+        before as f64 / (1024.0 * 1024.0),
         after as f64 / (1024.0 * 1024.0),
-        if debug {
-            String::new()
-        } else {
-            format!("，strip 前 {:.1} MB", before as f64 / (1024.0 * 1024.0))
-        }
     );
 
     if no_copy {
@@ -592,16 +581,6 @@ fn windows(args: &[String]) -> DynResult {
     }
     let dest = copy_to_windows(&exe, &out)?;
     println!("已放到 {dest}");
-    if run {
-        Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Start-Process -FilePath '{dest}'"),
-            ])
-            .status()?;
-        println!("已在 Windows 啟動；狀態留在 D:\\temp\\image-viewer");
-    }
     Ok(())
 }
 
@@ -653,10 +632,10 @@ fn bench() -> DynResult {
         std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into())
     );
     println!("- adapter texture limit: 8192 (eframe default; CPU-only bench)");
-    // `/proc` is a Linux interface. A Windows process started from a WSL
+    // `/proc` is Linux-specific. A Windows process started from a WSL
     // directory resolves `/proc/...` through the `\\wsl.localhost` share and
     // would report WSL's CPU and memory as if they were the host's.
-    if cfg!(unix) {
+    if cfg!(target_os = "linux") {
         if let Some(cpu) = cpu_model() {
             println!("- cpu: {cpu}");
         }
