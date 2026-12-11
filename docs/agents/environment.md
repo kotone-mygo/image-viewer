@@ -47,13 +47,13 @@ Windows 只做**測試建置**（ADR-0005）：不是支援平台，只是把手
 
 - 目標與工具：`scripts/env-probe.sh` 的 `win-target`、`x86_64-w64-mingw32-gcc`、`x86_64-w64-mingw32-strip`、`win-mount` 幾行就是真相，不要抄數字。這台機器**不需要** Windows 端的 Rust；要走原生 MSVC 得先請人裝 rustup（`~/.rustup` 唯讀，這裡裝不了），而且 repo 在 ext4，Windows 只能經 9p 讀。
 - 建置與交付：`cargo xtask windows`（另有 `--no-copy`、`--out DIR`）。它建 release、`strip`、用 `wslpath` 加 PowerShell 從 `\\wsl.localhost` 複製到 `D:\dev\image-viewer`。兩個 cargo 環境變數見「Cargo is read-only」。
-- 交付前先關掉正在跑的檢視器：Windows 會鎖住執行中的 exe，`Copy-Item` 失敗但舊檔還在，看起來像成功。`xtask windows` 現在用複製後的檔案大小比對，失敗就明講。
+- 交付前先關掉正在跑的檢視器：Windows 會鎖住執行中的 exe，`Copy-Item` 失敗但舊檔還在，看起來像成功。`scripts/win.sh stop` 走 `CloseMainWindow`（狀態與日誌會落地），`xtask windows` 用複製後的檔案大小比對，失敗就明講。
 - `/mnt/c`、`/mnt/d` 是 9p **唯讀**掛載：WSL 不能寫進 Windows 磁碟，只能讀（讀日誌正好夠用）。交付一律由 Windows 端拉檔。
 - 狀態在 `D:\temp\image-viewer\`：`config\config.toml`、`state\state.toml`、`state\log\latest.log`、`cache\thumbnails`。整個目錄刪掉就是重置。
-- 啟動與看證據：`powershell.exe -NoProfile -Command "Start-Process 'D:\dev\image-viewer\image-viewer.exe'"`；`Get-Process image-viewer | Select MainWindowTitle` 確認有視窗；日誌在 `/mnt/d/temp/image-viewer/state/log/latest.log`（WSL 可讀）。adapter 事實是日誌裡的 `wgpu adapter` 行。
+- 啟動與看證據：`scripts/win.sh run [檔案]` 先關舊的再啟動，印 pid／視窗標題／responding 與日誌尾巴（adapter 行在裡面）；`scripts/win.sh log [N]` 去 ANSI 後取 `latest.log` 尾巴；`scripts/win.sh shot [NAME]` 把整個視窗截到 `D:\temp\image-viewer\shots\NAME.png` 並印出 WSL 路徑，直接 `read_image`。截圖經 `SetProcessDPIAware` 與 DWM 邊界，高 DPI 也是 1:1。adapter 事實是日誌裡的 `wgpu adapter` 行。
 - exe 帶主控台黑框是預期的（CUI，沒有 `windows_subsystem`）；`--help` 與 panic 訊息因此看得到。
-- Bench：`cargo build --release --package xtask --target x86_64-pc-windows-gnu` 產生 `xtask.exe`，再在 Windows 上跑 `bench`。它讀 `/proc`，所以 `cpu`／`ram` 兩行會缺席；`bench` 本來就是 CPU-only。
-- 陷阱：從 WSL 目錄啟動 Windows 程式時，它的工作目錄是 `\\wsl.localhost\…`，任何 `/proc/…` 路徑都會被解析到 **WSL 的** `/proc`（9p 有把它暴露出來）。所以 `xtask.exe bench` 要 `Set-Location D:\…` 再跑，否則會把 WSL 的 RAM（7 GiB）印成主機的；`bench` 現在只在 `cfg!(unix)` 下讀 `/proc`。
+- Bench：`cargo xtask windows --bench` 會把 `xtask.exe` 一起交付、在 `D:\dev\image-viewer` 跑 `bench`，把報告寫到 `bench-windows.md` 再印出來。它是 CPU-only，`cpu`／`ram` 兩行在 Windows 缺席。
+- 陷阱：從 WSL 目錄啟動 Windows 程式時，它的工作目錄是 `\\wsl.localhost\…`，任何 `/proc/…` 路徑都會被解析到 **WSL 的** `/proc`（9p 有把它暴露出來）。所以 `xtask.exe bench` 要 `Set-Location D:\…` 再跑，否則會把 WSL 的 RAM（7 GiB）印成主機的；`bench` 只在 `cfg!(unix)` 下讀 `/proc`，`cargo xtask windows --bench` 與 `scripts/win.sh` 已經處理這件事。
 
 ## Seeing the window
 

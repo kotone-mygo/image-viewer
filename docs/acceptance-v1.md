@@ -71,6 +71,8 @@ Windows 11 26200（x64）、Intel Iris Xe（i5-1235U）。exe 由 `x86_64-pc-win
 
 沒有在 Windows 上實際點過：`rfd` 原生開檔／另存對話框、拖放、全螢幕、DPI 縮放、動畫播放、Crop／Save As 流程、隱藏檔開關（Windows 上只認 dotfile）。這些留給下一次手動 smoke，也記在 spec §7.2 #22。`--help` 的繁中輸出在預設 CP950 主控台會亂碼，`chcp 65001` 之後正常（已驗證）。
 
+> 2026-12-11：smoke 工具換成 `scripts/win.sh`（`run [檔案]`／`stop`／`log [N]`／`shot [NAME]`），截圖寫到 `D:\temp\image-viewer\shots\`、WSL 從 `/mnt/d/...` 讀；bench 由 `cargo xtask windows --bench` 一次跑完並寫出 `bench-windows.md`。
+
 ## 未驗證／待原生機
 
 - §8 標 `[原生]` 的 launcher、檔案管理器預設程式、X11 拖放。

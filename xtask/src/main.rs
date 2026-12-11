@@ -38,7 +38,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "用法：cargo xtask <install|uninstall|bench|gen-fixtures [DIR] [--all]|windows [--no-copy] [--out DIR]|shot [--view V] [--image PATH] [--config FILE] [--crop x,y,w,h] [--out DIR] [--name N] [--dump-layout]>"
+                "用法：cargo xtask <install|uninstall|bench|gen-fixtures [DIR] [--all]|windows [--no-copy] [--out DIR] [--bench]|shot [--view V] [--image PATH] [--config FILE] [--crop x,y,w,h] [--out DIR] [--name N] [--dump-layout]>"
             );
             std::process::exit(2);
         }
@@ -520,7 +520,11 @@ const WINDOWS_OUT: &str = r"D:\dev\image-viewer";
 /// state under `D:\temp\image-viewer` and ships no installer (ADR-0005).
 fn windows_test_build(args: &[String]) -> DynResult {
     let no_copy = args.iter().any(|a| a == "--no-copy");
+    let bench = args.iter().any(|a| a == "--bench");
     let out = flag_value(args, "--out").unwrap_or_else(|| WINDOWS_OUT.to_owned());
+    if bench && no_copy {
+        return Err("--bench 要拿掉 --no-copy：bench 在 Windows 上跑".into());
+    }
 
     if let Ok(output) = Command::new("rustup")
         .args(["target", "list", "--installed"])
@@ -580,24 +584,88 @@ fn windows_test_build(args: &[String]) -> DynResult {
         println!("--no-copy：exe 留在上面的路徑");
         return Ok(());
     }
-    let dest = copy_to_windows(&exe, &out)?;
+    let dest = copy_to_windows(&exe, &out, "image-viewer.exe")?;
     println!("已放到 {dest}");
+    if bench {
+        windows_bench(&target_dir, &out)?;
+    }
+    Ok(())
+}
+
+/// `--bench`: ship `xtask.exe` and run the CPU bench on the Windows side.
+fn windows_bench(target_dir: &Path, out: &str) -> DynResult {
+    println!("建置 xtask（{WINDOWS_TARGET}, release）…");
+    let build = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--release",
+            "--package",
+            "xtask",
+            "--target",
+            WINDOWS_TARGET,
+        ])
+        .current_dir(repo_root())
+        .status()?;
+    if !build.success() {
+        return Err("cargo build --package xtask 失敗".into());
+    }
+    let xtask = target_dir
+        .join(WINDOWS_TARGET)
+        .join("release")
+        .join("xtask.exe");
+    if !xtask.is_file() {
+        return Err(format!("找不到 {}", xtask.display()).into());
+    }
+    let dest = copy_to_windows(&xtask, out, "xtask.exe")?;
+    println!("已放到 {dest}");
+    // Set-Location matters: from a WSL directory a `/proc/…` path resolves to
+    // WSL's /proc through the 9p share, which prints the wrong RAM. bench is
+    // CPU-only, so `cpu`/`ram` stay absent on Windows (docs/agents/environment.md).
+    let report = format!(r"{out}\bench-windows.md");
+    let script = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+         Set-Location '{out}'; \
+         & '.\\xtask.exe' bench | Out-File -Encoding utf8 '{report}'; \
+         'exit=' + $LASTEXITCODE"
+    );
+    let run = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&run.stdout).replace('\r', "");
+    println!("{}", stdout.trim());
+    if !stdout.contains("exit=0") {
+        return Err(format!("Windows 上的 xtask bench 失敗（{}）", stdout.trim()).into());
+    }
+    let wsl = Command::new("wslpath").arg("-u").arg(&report).output()?;
+    if !wsl.status.success() {
+        return Err("wslpath -u 失敗".into());
+    }
+    let path = String::from_utf8_lossy(&wsl.stdout).trim().to_owned();
+    println!("報告：{path}");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => print!("{}", text.trim_start_matches('\u{feff}')),
+        Err(error) => println!("（讀不到報告：{error}）"),
+    }
     Ok(())
 }
 
 /// Copy through the Windows side: `/mnt/c` and `/mnt/d` are read-only mounts
 /// inside WSL, so the file travels over the `\\\\wsl.localhost` share instead.
-fn copy_to_windows(exe: &Path, out: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn copy_to_windows(
+    file: &Path,
+    out: &str,
+    name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     let unc = Command::new("wslpath")
         .arg("-w")
-        .arg(exe)
+        .arg(file)
         .output()
         .map_err(|_| "找不到 wslpath：這不是 WSL，改用 --no-copy 自己複製")?;
     if !unc.status.success() {
         return Err("wslpath -w 失敗：這不是 WSL，改用 --no-copy 自己複製".into());
     }
     let unc = String::from_utf8(unc.stdout)?.trim().to_owned();
-    let dest = format!("{out}\\image-viewer.exe");
+    let dest = format!(r"{out}\{name}");
     let script = format!(
         "New-Item -ItemType Directory -Force -Path '{out}' | Out-Null; \
          Copy-Item -LiteralPath '{unc}' -Destination '{dest}' -Force; \
@@ -943,7 +1011,12 @@ fn bench() -> DynResult {
         elapsed * 1000.0 / anim_frames as f64,
         anim_frames as f64 / elapsed
     );
-    println!("\n> WSLg/software rasterizer numbers are a regression baseline, not a release gate (§4.5).");
+    let baseline = if cfg!(windows) {
+        "Windows CPU-only"
+    } else {
+        "WSLg/software rasterizer"
+    };
+    println!("\n> {baseline} numbers are a regression baseline, not a release gate (§4.5).");
     Ok(())
 }
 
