@@ -11,7 +11,8 @@ use fast_image_resize as fir;
 use rayon::prelude::*;
 
 use crate::core::{
-    display_size, display_transform, Affine, Edit, Orientation, Rect, Size, TileKey, ViewerError,
+    display_size, display_transform, Affine, Edit, Format, Orientation, Rect, Size, TileKey,
+    ViewerError,
 };
 
 pub const TILE: u32 = 512;
@@ -21,6 +22,39 @@ pub const DECODED_BUDGET: usize = 1_500_000_000;
 pub const VRAM_BUDGET: usize = 256 * 1024 * 1024;
 /// Per-frame texture upload budget (spec §3.5).
 pub const UPLOAD_BUDGET: usize = 16 * 1024 * 1024;
+/// Scalable sources render at most this edge per call (spec §3.4).
+pub const SCALABLE_MAX_EDGE: u32 = 16_384;
+/// Scalable sources render at most 64 MP per call (spec §3.4).
+pub const SCALABLE_MAX_PIXELS: u64 = 64_000_000;
+/// PDF Actual Size is 96 dpi; its render is capped at 600 dpi (spec §3.4).
+pub const PDF_MAX_DPI: f32 = 600.0;
+pub const PDF_ACTUAL_DPI: f32 = 96.0;
+
+/// Target pixel size for a scalable render: Actual Size × zoom, then clamped
+/// to the format cap, the 64 MP budget and the adapter texture limit. The GPU
+/// upscales whatever the cap removed (spec §3.4).
+pub fn scalable_target(format: Format, display: Size, zoom: f32, texture_limit: u32) -> Size {
+    let mut scale = zoom.max(0.000_1);
+    if format == Format::Pdf {
+        scale = scale.min(PDF_MAX_DPI / PDF_ACTUAL_DPI);
+    }
+    let mut w = (display.w as f32 * scale).round().max(1.0);
+    let mut h = (display.h as f32 * scale).round().max(1.0);
+    let edge_cap = SCALABLE_MAX_EDGE.min(texture_limit.max(1)) as f32;
+    let edge = w.max(h);
+    if edge > edge_cap {
+        let factor = edge_cap / edge;
+        w = (w * factor).round().max(1.0);
+        h = (h * factor).round().max(1.0);
+    }
+    let area = w * h;
+    if area > SCALABLE_MAX_PIXELS as f32 {
+        let factor = (SCALABLE_MAX_PIXELS as f32 / area).sqrt();
+        w = (w * factor).round().max(1.0);
+        h = (h * factor).round().max(1.0);
+    }
+    Size::new(w as u32, h as u32)
+}
 
 pub struct Level {
     pub k: u32,
@@ -542,5 +576,30 @@ mod tests {
         p.get_or_build(3).unwrap();
         assert!(p.bytes() <= p.budget());
         assert!(p.levels.contains_key(&0));
+    }
+
+    #[test]
+    fn scalable_target_tracks_zoom_and_caps() {
+        let display = Size::new(1000, 500);
+        assert_eq!(
+            scalable_target(Format::Svg, display, 2.0, 8192),
+            Size::new(2000, 1000)
+        );
+        // Adapter texture limit caps the render; the GPU upscales the rest.
+        assert_eq!(
+            scalable_target(Format::Svg, display, 16.0, 8192),
+            Size::new(8192, 4096)
+        );
+        // The 64 MP budget also caps a square render.
+        let big = scalable_target(Format::Svg, Size::new(20000, 20000), 1.0, 32768);
+        assert!(big.area() <= SCALABLE_MAX_PIXELS);
+        // PDF is capped at 600 dpi, i.e. 6.25× the 96 dpi page.
+        assert_eq!(
+            scalable_target(Format::Pdf, Size::new(794, 1123), 16.0, 8192),
+            Size::new(
+                (794.0f32 * 6.25).round() as u32,
+                (1123.0f32 * 6.25).round() as u32
+            )
+        );
     }
 }

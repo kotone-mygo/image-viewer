@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use image_viewer::core::{Affine, Size};
+use image_viewer::core::{Affine, DecodeQuality, RenderRequest, Size};
 use image_viewer::render;
 
 const MIMES: &[&str] = &[
@@ -18,6 +18,29 @@ const MIMES: &[&str] = &[
     "image/x-icon",
     "image/vnd.microsoft.icon",
     "image/qoi",
+    "image/jxl",
+    "image/avif",
+    "image/vnd.adobe.photoshop",
+    "image/svg+xml",
+    "application/pdf",
+    "image/x-dcraw",
+];
+
+/// Only these become the desktop's default handler; PDF / SVG / RAW are
+/// registered as handlers without taking over the default (spec §2.4).
+const DEFAULT_MIMES: &[&str] = &[
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "image/tiff",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "image/qoi",
+    "image/jxl",
+    "image/avif",
+    "image/vnd.adobe.photoshop",
 ];
 
 fn main() {
@@ -132,7 +155,7 @@ fn install() -> DynResult {
     }
 
     let mut configured = 0;
-    for mime in MIMES {
+    for mime in DEFAULT_MIMES {
         if set_default_mime(mime) {
             configured += 1;
         } else {
@@ -140,9 +163,10 @@ fn install() -> DynResult {
         }
     }
     println!(
-        "installed {} ({} MIME types configured)",
+        "installed {} ({} default MIME types, {} handler-only)",
         installed_bin.display(),
-        configured
+        configured,
+        MIMES.len() - DEFAULT_MIMES.len()
     );
     println!("desktop: {}", desktop_path.display());
     println!("icon:    {}", icon_dst.display());
@@ -1011,6 +1035,7 @@ fn bench() -> DynResult {
         elapsed * 1000.0 / anim_frames as f64,
         anim_frames as f64 / elapsed
     );
+    bench_v11();
     let baseline = if cfg!(windows) {
         "Windows CPU-only"
     } else {
@@ -1018,6 +1043,147 @@ fn bench() -> DynResult {
     };
     println!("\n> {baseline} numbers are a regression baseline, not a release gate (§4.5).");
     Ok(())
+}
+
+/// v1.1 decoder cases (spec §4.5). Fixtures live under `.worktrees/_scratch`;
+/// a missing fixture is reported, never treated as a failure.
+fn bench_v11() {
+    println!("\n## v1.1 decoders");
+    println!(
+        "- features: avif={} psd={} raw={}",
+        cfg!(feature = "avif"),
+        cfg!(feature = "psd"),
+        cfg!(feature = "raw")
+    );
+    println!(
+        "- deps: jxl-oxide 0.12.6, resvg 0.51, avif-decode 3.0.0, avif-parse 2.1, psd 0.3.5, rawler 0.8.0"
+    );
+    let scratch = scratch_dir();
+    let svg_bench = scratch.join("fixtures/bench-24mp.svg");
+    if !svg_bench.exists() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="6000" height="4000" viewBox="0 0 6000 4000">
+<defs><linearGradient id="g"><stop offset="0" stop-color="#e33"/><stop offset="1" stop-color="#36f"/></linearGradient></defs>
+<rect width="6000" height="4000" fill="url(#g)"/>
+<g fill="none" stroke="#fff" stroke-width="6">
+<circle cx="1500" cy="1200" r="700"/><circle cx="4500" cy="2800" r="900"/>
+<path d="M200 3800 L3000 300 L5800 3800 Z"/><path d="M0 0 L6000 4000 M6000 0 L0 4000"/>
+</g></svg>"##;
+        let _ = fs::create_dir_all(scratch.join("fixtures"));
+        let _ = fs::write(&svg_bench, svg);
+    }
+    let cases: &[(&str, PathBuf)] = &[
+        ("JXL 8 MP", scratch.join("research-jxl/gradient-8mp.jxl")),
+        (
+            "AVIF 24 MP",
+            scratch.join("research-avif/fixtures/24mp-q60.avif"),
+        ),
+        (
+            "PSD 24 MP",
+            scratch.join("research-psd/fixtures/rgb24mp-rle.psd"),
+        ),
+        ("SVG 24 MP", svg_bench),
+    ];
+    for (label, path) in cases {
+        if !path.is_file() {
+            println!("- {label}: skipped (fixture missing: {})", path.display());
+            continue;
+        }
+        let started = Instant::now();
+        match image_viewer::decode::open_source(path) {
+            Ok((mut source, _metadata)) => {
+                let meta = source.meta().clone();
+                let request = RenderRequest {
+                    max_dimension: None,
+                    quality: DecodeQuality::Full,
+                };
+                match source.frame(0, &request) {
+                    Ok(frame) => println!(
+                        "- {label}: {:.0} ms, {}x{} ({})",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        frame.width,
+                        frame.height,
+                        meta.format.display_name()
+                    ),
+                    Err(error) => println!("- {label}: decode failed: {}", error.log_line()),
+                }
+                let start = Instant::now();
+                match image_viewer::decode::decode_thumbnail(path, meta.format, 256) {
+                    Ok((rgba, size, _)) => {
+                        match image_viewer::render::thumbnail_rgba(&rgba, size, 256) {
+                            Ok((_, thumb)) => println!(
+                                "- {label} thumbnail: {:.0} ms, {}x{}",
+                                start.elapsed().as_secs_f64() * 1000.0,
+                                thumb.w,
+                                thumb.h
+                            ),
+                            Err(error) => {
+                                println!("- {label} thumbnail: resize failed: {}", error.log_line())
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        println!("- {label} thumbnail: failed: {}", error.log_line())
+                    }
+                }
+            }
+            Err(error) => println!("- {label}: open failed: {}", error.log_line()),
+        }
+    }
+    bench_pdf(scratch);
+}
+
+fn bench_pdf(scratch: PathBuf) {
+    let a4 = scratch.join("research-pdf/fixtures/a4.pdf");
+    let pages = scratch.join("research-pdf/fixtures/pages12.pdf");
+    if !a4.is_file() {
+        println!("- PDF: skipped (fixture missing: {})", a4.display());
+        return;
+    }
+    let Ok((mut source, _metadata)) = image_viewer::decode::open_source(&a4) else {
+        println!("- PDF: open failed");
+        return;
+    };
+    let meta = source.meta().clone();
+    let long = meta.size.w.max(meta.size.h);
+    for (label, long_edge) in [
+        (
+            "PDF A4 150 dpi",
+            (meta.size.w as f32 * 150.0 / 96.0).round() as u32,
+        ),
+        ("PDF A4 100% (96 dpi)", long),
+        ("PDF A4 400%", long * 4),
+    ] {
+        let request = RenderRequest {
+            max_dimension: Some(long_edge),
+            quality: DecodeQuality::Full,
+        };
+        let start = Instant::now();
+        match source.frame(0, &request) {
+            Ok(frame) => println!(
+                "- {label}: {:.0} ms, {}x{}",
+                start.elapsed().as_secs_f64() * 1000.0,
+                frame.width,
+                frame.height
+            ),
+            Err(error) => println!("- {label}: failed: {}", error.log_line()),
+        }
+    }
+    if pages.is_file() {
+        if let Ok((mut source, _)) = image_viewer::decode::open_source(&pages) {
+            let request = RenderRequest {
+                max_dimension: Some(1241),
+                quality: DecodeQuality::Full,
+            };
+            let start = Instant::now();
+            match source.frame(1, &request) {
+                Ok(_) => println!(
+                    "- PDF page switch (2 / 12): {:.0} ms",
+                    start.elapsed().as_secs_f64() * 1000.0
+                ),
+                Err(error) => println!("- PDF page switch: failed: {}", error.log_line()),
+            }
+        }
+    }
 }
 
 fn unix_time() -> u64 {

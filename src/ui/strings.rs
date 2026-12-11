@@ -27,6 +27,9 @@ pub const DIR_UNREADABLE: &str = "無法讀取目錄";
 pub const ONE_FILE: &str = "一次只開一個檔案";
 pub const CACHE_UNWRITABLE: &str = "縮圖快取無法寫入，本次不寫快取";
 pub const THUMB_COUNT_SUFFIX: &str = "張";
+pub const PAGE_LABEL: &str = "頁";
+pub const PREVIEW_SUFFIX: &str = "（預覽）";
+pub const JXL_ANIMATION_FIRST_FRAME: &str = "動畫 JXL：僅顯示第一格";
 pub const UNDO_LABEL: &str = "復原";
 pub const RATIO: &str = "比例";
 pub const RATIO_FREE: &str = "自由";
@@ -74,6 +77,8 @@ pub const SHOW_HIDDEN_LABEL: &str = "顯示隱藏檔";
 pub const CACHE_PATH: &str = "快取路徑";
 pub const LOG_PATH: &str = "日誌路徑";
 pub const FONT_LICENSE: &str = "字型授權：SIL Open Font License 1.1（Noto Sans TC 子集）";
+pub const POPPLER_READY: &str = "poppler-utils：已安裝（PDF）";
+pub const POPPLER_MISSING: &str = "poppler-utils：未安裝（PDF 無法開啟）";
 pub const HELP_AUDIT: &str = "每個鍵盤動作都有滑鼠入口；本表與工具列、Command::ALL 同源。";
 pub const HELP_MOUSE: &str = "全域滑鼠規則";
 pub const HELP_MOUSE_LINES: &[&str] = &[
@@ -95,6 +100,8 @@ pub fn command_short(command: Command, playing: bool) -> &'static str {
         Command::Open => "Open",
         Command::Prev => "<",
         Command::Next => ">",
+        Command::PagePrev => "Pg<",
+        Command::PageNext => "Pg>",
         Command::ZoomIn => "+",
         Command::ZoomOut => "-",
         Command::Fit => "Fit",
@@ -123,6 +130,8 @@ pub fn command_full(command: Command) -> &'static str {
         Command::Open => "開啟檔案",
         Command::Prev => "上一張",
         Command::Next => "下一張",
+        Command::PagePrev => "上一頁",
+        Command::PageNext => "下一頁",
         Command::ZoomIn => "放大",
         Command::ZoomOut => "縮小",
         Command::Fit => "適合視窗",
@@ -145,6 +154,8 @@ pub fn command_shortcut(command: Command) -> &'static str {
         Command::Open => "Ctrl+O",
         Command::Prev => "←",
         Command::Next => "→",
+        Command::PagePrev => "PageUp",
+        Command::PageNext => "PageDown",
         Command::ZoomIn => "+",
         Command::ZoomOut => "-",
         Command::Fit => "F",
@@ -165,6 +176,7 @@ pub fn command_shortcut(command: Command) -> &'static str {
 pub fn command_mouse(command: Command) -> &'static str {
     match command {
         Command::Open => "頂列、空狀態大按鈕",
+        Command::PagePrev | Command::PageNext => "頂列（multi_page）",
         Command::ZoomIn => "頂列、滾輪上、pinch",
         Command::ZoomOut => "頂列、滾輪下、pinch",
         Command::Fit | Command::Actual => "頂列、雙擊畫布",
@@ -193,6 +205,15 @@ pub fn size_label(w: u32, h: u32) -> String {
     format!("{w}×{h}")
 }
 
+/// `W×H（預覽）` for RAW, `W×H` otherwise (spec §5.7).
+pub fn size_label_for(format: crate::core::Format, w: u32, h: u32) -> String {
+    if format == crate::core::Format::Raw {
+        format!("{w}×{h}{PREVIEW_SUFFIX}")
+    } else {
+        size_label(w, h)
+    }
+}
+
 pub fn saved_message(name: &str) -> String {
     format!("已另存 {name}")
 }
@@ -205,15 +226,27 @@ pub fn open_banner_first(name: &str, error: &crate::core::ViewerError) -> (Strin
     use crate::core::ViewerError;
     match error {
         ViewerError::Unavailable { component, hint } => (
-            format!("無法開啟 {name}：此版本尚未支援 {component}。"),
-            Some(format!("{component} 會在 {hint} 加入。")),
+            if *hint == "install" {
+                format!("無法開啟 {name}：缺少 {component}。")
+            } else if hint.starts_with("feature:") {
+                format!("無法開啟 {name}：此 build 未包含 {component}。")
+            } else {
+                format!("無法開啟 {name}：此版本尚未支援 {component}。")
+            },
+            if *hint == "install" {
+                Some("請安裝後再試。".to_owned())
+            } else if let Some(feature) = hint.strip_prefix("feature:") {
+                Some(format!("用 --features {feature} 重新建置。"))
+            } else {
+                Some(format!("{component} 會在 {hint} 加入。"))
+            },
         ),
         ViewerError::Unsupported { format, detail } => (
             format!(
                 "無法開啟 {name}：不支援的 {} 變體（{detail}）。",
                 format.display_name()
             ),
-            Some("例：請先轉存為一般 TIFF 或 PNG。".to_owned()),
+            Some("例：請先轉存為一般影像。".to_owned()),
         ),
         ViewerError::Corrupt { .. } => (format!("無法開啟 {name}：檔案損壞或格式不符。"), None),
         ViewerError::ResourceLimit { limit, actual } => {
@@ -319,7 +352,7 @@ mod command_tests {
 
     #[test]
     fn every_command_has_a_complete_row() {
-        assert_eq!(Command::ALL.len(), 17);
+        assert_eq!(Command::ALL.len(), 19);
         for command in Command::ALL {
             assert!(!command_full(command).is_empty());
             assert!(!command_short(command, false).is_empty());

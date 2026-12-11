@@ -29,6 +29,7 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
 const CONFIG_DEBOUNCE: Duration = Duration::from_millis(500);
 const STATUS_TTL: Duration = Duration::from_secs(5);
 const VIEW_RETRY: Duration = Duration::from_millis(150);
+const RENDER_DEBOUNCE: Duration = Duration::from_millis(100);
 const THUMB_RETRY: Duration = Duration::from_millis(500);
 const DRAWER_WIDTH: f32 = 430.0;
 const DRAWER_MAX_HEIGHT: f32 = 520.0;
@@ -55,6 +56,9 @@ enum ViewSig {
         rect: Rect,
         scale: u32,
         frame: u32,
+    },
+    Render {
+        target: Size,
     },
 }
 
@@ -228,6 +232,7 @@ pub struct ViewerApp {
     tile_level: Option<u32>,
     max_texture: usize,
     pending_fit: Option<ViewSig>,
+    render_due: Option<(ViewSig, Instant)>,
 
     dir: Option<PathBuf>,
     entries: Vec<EntryUi>,
@@ -332,6 +337,7 @@ impl ViewerApp {
             tile_level: None,
             max_texture,
             pending_fit: None,
+            render_due: None,
             dir: None,
             entries: Vec::new(),
             selected: None,
@@ -558,6 +564,9 @@ impl ViewerApp {
             editable_still: meta.is_some_and(|m| m.capabilities.editable && m.frame_count == 1),
             has_history: !self.history.is_empty(),
             is_animation: meta.is_some_and(|m| m.capabilities.animation),
+            multi_page: meta.is_some_and(|m| m.capabilities.multi_page),
+            page: meta.map_or(0, |m| m.page),
+            frame_count: meta.map_or(1, |m| m.frame_count),
             list_len: self.entries.len(),
             list_index: self.list_index(),
             image_is_1x1: display.is_some_and(|s| s.w == 1 && s.h == 1),
@@ -577,6 +586,27 @@ impl ViewerApp {
                     }
                     let path = self.pending_source.take().or_else(|| self.selected.clone());
                     self.apply_opened(ctx, path, meta, now);
+                }
+                Event::PageChanged { gen, meta } => {
+                    if gen != self.gen {
+                        continue;
+                    }
+                    self.engine.reset_edits(gen, meta.size, meta.orientation);
+                    self.pending_source = None;
+                    self.meta = Some(meta);
+                    self.pan = Vec2::ZERO;
+                    self.tiles.clear();
+                    self.tile_bytes = 0;
+                    self.tile_order.clear();
+                    self.tile_level = None;
+                    self.history.clear();
+                    self.snapshot.clear();
+                    self.display_tex_sig = None;
+                    self.pending_fit = None;
+                    self.render_due = None;
+                    self.last_sig = None;
+                    self.banner = None;
+                    self.loading_since = Some(now);
                 }
                 Event::DisplayReady { gen, pixels, size } => {
                     if gen != self.gen {
@@ -741,6 +771,8 @@ impl ViewerApp {
                     if code == "thumb_cache_write" && !self.thumb_cache_warned {
                         self.thumb_cache_warned = true;
                         self.set_status(strings::CACHE_UNWRITABLE.to_owned(), true, now);
+                    } else if code == "jxl_animation_first_frame" {
+                        self.set_status(strings::JXL_ANIMATION_FIRST_FRAME.to_owned(), false, now);
                     }
                 }
             }
@@ -775,6 +807,7 @@ impl ViewerApp {
         self.failed_entries
             .remove(&path.clone().unwrap_or_default());
         self.last_sig = None;
+        self.render_due = None;
         self.saved_path = None;
         self.saving_target = None;
         self.prefetch_requested.clear();
@@ -880,6 +913,7 @@ impl ViewerApp {
         self.tile_bytes = 0;
         self.tile_order.clear();
         self.loading_since = None;
+        self.render_due = None;
         self.playing = false;
         self.anim_next = None;
         let (first, second) = strings::open_banner_first(name, error);
@@ -1207,6 +1241,14 @@ impl ViewerApp {
         let ppp = ctx.pixels_per_point();
         let zoom = self.current_zoom(display, rect, ppp);
         self.clamp_pan(display, rect, ppp, zoom);
+        if self
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.capabilities.scalable_render)
+        {
+            self.sync_scalable_view(now, display, zoom);
+            return;
+        }
         let target = Size::new(
             ((display.w as f32 * zoom).round() as u32).max(1),
             ((display.h as f32 * zoom).round() as u32).max(1),
@@ -1269,6 +1311,45 @@ impl ViewerApp {
             self.loading_since.get_or_insert(now);
             self.tile_level = Some(level);
         }
+    }
+
+    /// 100 ms debounced `ViewRequest::Render` for SVG / PDF (spec §3.4).
+    fn sync_scalable_view(&mut self, now: Instant, display: Size, zoom: f32) {
+        let Some(meta) = self.meta.as_ref() else {
+            return;
+        };
+        let format = meta.format;
+        let target = render::scalable_target(format, display, zoom, self.max_texture as u32);
+        let sig = ViewSig::Render { target };
+        if self.display_tex_sig.as_ref() == Some(&sig) {
+            self.loading_since = None;
+            return;
+        }
+        if self.pending_fit.as_ref() == Some(&sig) {
+            let retry = self
+                .last_request_at
+                .is_some_and(|at| now.duration_since(at) > Duration::from_secs(2));
+            if !retry {
+                return;
+            }
+        }
+        match &self.render_due {
+            Some((due, at)) if due == &sig => {
+                if now.duration_since(*at) < RENDER_DEBOUNCE {
+                    return;
+                }
+            }
+            _ => {
+                self.render_due = Some((sig, now));
+                return;
+            }
+        }
+        self.engine
+            .request_view(self.gen, ViewRequest::Render { target });
+        self.pending_fit = Some(sig);
+        self.last_request_at = Some(now);
+        self.render_due = None;
+        self.loading_since.get_or_insert(now);
     }
 
     fn visible_display_rect(&self, display: Size, image_rect: ERect, canvas: ERect) -> Rect {
@@ -1334,6 +1415,10 @@ impl ViewerApp {
                 cmd = Some(Command::Prev);
             } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
                 cmd = Some(Command::Next);
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+                cmd = Some(Command::PagePrev);
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+                cmd = Some(Command::PageNext);
             } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
                 || i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
             {
@@ -1448,6 +1533,21 @@ impl ViewerApp {
             Command::Open => self.open_file_dialog(),
             Command::Prev => self.navigate(-1),
             Command::Next => self.navigate(1),
+            Command::PagePrev | Command::PageNext => {
+                let Some(meta) = self.meta.as_ref() else {
+                    return;
+                };
+                let page = if command == Command::PagePrev {
+                    meta.page.saturating_sub(1)
+                } else {
+                    meta.page.saturating_add(1)
+                };
+                let gen = self.engine.request_page(self.gen, page);
+                if gen != self.gen {
+                    self.gen = gen;
+                    self.loading_since.get_or_insert_with(Instant::now);
+                }
+            }
             Command::ZoomIn => self.zoom_by(1.1, ctx),
             Command::ZoomOut => self.zoom_by(1.0 / 1.1, ctx),
             Command::Fit => {
@@ -1863,7 +1963,12 @@ impl ViewerApp {
                             command = Some(Command::PlayPause);
                         }
                         ui.menu_button(strings::MORE, |ui| {
-                            for cmd in [
+                            let mut commands = Vec::new();
+                            if ctxb.multi_page {
+                                commands.push(Command::PagePrev);
+                                commands.push(Command::PageNext);
+                            }
+                            commands.extend([
                                 Command::RotateCw,
                                 Command::RotateCcw,
                                 Command::Crop,
@@ -1873,7 +1978,8 @@ impl ViewerApp {
                                 Command::ToggleList,
                                 Command::Help,
                                 Command::Settings,
-                            ] {
+                            ]);
+                            for cmd in commands {
                                 let enabled = cmd.enabled(ctxb);
                                 let label = format!(
                                     "{}  {}",
@@ -1892,6 +1998,11 @@ impl ViewerApp {
                     } else {
                         for cmd in Command::ALL {
                             if cmd == Command::PlayPause && !ctxb.is_animation {
+                                continue;
+                            }
+                            if matches!(cmd, Command::PagePrev | Command::PageNext)
+                                && !ctxb.multi_page
+                            {
                                 continue;
                             }
                             if command_button(ui, cmd, ctxb, presentation, playing) {
@@ -2047,6 +2158,11 @@ impl ViewerApp {
     fn draw_status(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let format = self.meta.as_ref().map(|m| m.format);
+        let page_info = self
+            .meta
+            .as_ref()
+            .filter(|m| m.capabilities.multi_page)
+            .map(|m| (m.page, m.frame_count));
         let display = self.display_size();
         let index = self.list_index();
         let total = self.entries.len();
@@ -2105,6 +2221,18 @@ impl ViewerApp {
                         ui.label(RichText::new(strings::DECODING).small().color(theme::MUTED));
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if let Some((page, count)) = page_info {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}/{}",
+                                    strings::PAGE_LABEL,
+                                    page + 1,
+                                    count
+                                ))
+                                .small()
+                                .color(theme::MUTED),
+                            );
+                        }
                         if let Some(format) = format {
                             ui.label(
                                 RichText::new(format.display_name())
@@ -2119,7 +2247,7 @@ impl ViewerApp {
                             );
                             if let Some(size) = display {
                                 ui.label(
-                                    RichText::new(strings::size_label(size.w, size.h))
+                                    RichText::new(strings::size_label_for(format, size.w, size.h))
                                         .small()
                                         .color(theme::MUTED),
                                 );
@@ -2528,10 +2656,15 @@ impl ViewerApp {
         zoom: f32,
         canvas: ERect,
     ) {
-        let use_tiles = self.zoom != Zoom::Fit
-            || image_rect.width() as usize > self.max_texture
-            || image_rect.height() as usize > self.max_texture
-            || self.tile_level.is_some();
+        let scalable = self
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.capabilities.scalable_render);
+        let use_tiles = !scalable
+            && (self.zoom != Zoom::Fit
+                || image_rect.width() as usize > self.max_texture
+                || image_rect.height() as usize > self.max_texture
+                || self.tile_level.is_some());
         if use_tiles {
             let level = self.tile_level.unwrap_or_else(|| {
                 let target = Size::new(
@@ -3121,6 +3254,12 @@ impl ViewerApp {
                                 .small()
                                 .color(theme::MUTED),
                         );
+                        let poppler = if crate::decode::tool_available("pdftoppm") {
+                            strings::POPPLER_READY
+                        } else {
+                            strings::POPPLER_MISSING
+                        };
+                        ui.label(RichText::new(poppler).small().color(theme::MUTED));
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -3335,6 +3474,10 @@ impl ViewerApp {
 
     fn maybe_prefetch(&mut self, ctx: &egui::Context, now: Instant) {
         if self.zoom != Zoom::Fit
+            || self
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.capabilities.scalable_render)
             || self.playing
             || self.modal.is_some()
             || self.busy()
@@ -3373,7 +3516,7 @@ impl ViewerApp {
         }
         for neighbor in neighbors {
             let entry = &self.entries[neighbor];
-            if entry.format.is_none() || self.previews.contains_key(&entry.path) {
+            if !entry.format.is_some_and(Format::is_v1) || self.previews.contains_key(&entry.path) {
                 continue;
             }
             if self.prefetch_requested.contains(&entry.path) {
@@ -3414,6 +3557,15 @@ impl ViewerApp {
         }
         if let Some(at) = self.resize_at {
             let due = at + RESIZE_DEBOUNCE;
+            let now = Instant::now();
+            if now >= due {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+        if let Some((_, at)) = &self.render_due {
+            let due = *at + RENDER_DEBOUNCE;
             let now = Instant::now();
             if now >= due {
                 ctx.request_repaint();
@@ -3565,6 +3717,12 @@ fn thumb_key_for(path: &Path) -> Option<ThumbKey> {
 
 fn thumb_reason(error: &ViewerError) -> String {
     match error {
+        ViewerError::Unavailable { component, hint } if *hint == "install" => {
+            format!("缺少 {component}")
+        }
+        ViewerError::Unavailable { component, hint } if hint.starts_with("feature:") => {
+            format!("此 build 未包含 {component}")
+        }
         ViewerError::Unavailable { component, .. } => format!("此版本尚未支援 {component}"),
         ViewerError::Unsupported { detail, .. } => format!("不支援的變體（{detail}）"),
         ViewerError::Corrupt { .. } => "檔案損壞".to_owned(),

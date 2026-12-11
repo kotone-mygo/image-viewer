@@ -7,4 +7,4 @@ Icon=image-viewer
 Terminal=false
 Categories=Graphics;Viewer;
 StartupWMClass=image-viewer
-MimeType=image/jpeg;image/png;image/webp;image/gif;image/bmp;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/qoi;
+MimeType=image/jpeg;image/png;image/webp;image/gif;image/bmp;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/qoi;image/jxl;image/avif;image/vnd.adobe.photoshop;image/svg+xml;application/pdf;image/x-dcraw;

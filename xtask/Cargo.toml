@@ -5,6 +5,12 @@ edition = "2021"
 rust-version = "1.100"
 publish = false
 
+[features]
+default = ["avif", "psd", "raw"]
+avif = ["image-viewer/avif"]
+psd = ["image-viewer/psd"]
+raw = ["image-viewer/raw"]
+
 [dependencies]
 image-viewer = { path = ".." }
 image = { version = "0.25", default-features = false, features = [

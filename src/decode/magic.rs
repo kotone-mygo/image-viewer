@@ -38,7 +38,7 @@ pub fn magic_format(head: &[u8]) -> Option<Format> {
     if head.starts_with(&[0xFF, 0x0A]) {
         return Some(Format::Jxl);
     }
-    if head.len() >= 12 && head.starts_with(&[0, 0, 0, 0x0C]) && &head[4..8] == b"JXL " {
+    if head.len() >= 12 && &head[4..8] == b"JXL " {
         return Some(Format::Jxl);
     }
     if head.starts_with(b"%PDF") {
@@ -49,6 +49,10 @@ pub fn magic_format(head: &[u8]) -> Option<Format> {
     }
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return Some(Format::Video);
+    }
+    // `.svgz` (gzip) has no signature of its own; the extension confirms it.
+    if head.starts_with(&[0x1F, 0x8B]) {
+        return Some(Format::Svg);
     }
     if head.len() >= 4 && head[0..3] == [0, 0, 1] {
         return Some(Format::Video);
@@ -74,6 +78,10 @@ pub fn magic_format(head: &[u8]) -> Option<Format> {
 /// The extension names an image whose magic must still be plausible. Future
 /// formats are not magic-checked beyond their container (spec §5.3).
 pub fn magic_matches(ext: Format, magic: Option<Format>) -> bool {
+    // RAW uses a byte probe at open time, never magic at scan time (§5.3).
+    if ext == Format::Raw {
+        return true;
+    }
     let Some(magic) = magic else {
         return false;
     };
@@ -96,7 +104,11 @@ pub fn magic_matches(ext: Format, magic: Option<Format>) -> bool {
 fn looks_like_svg(head: &[u8]) -> bool {
     let text = String::from_utf8_lossy(head);
     let text = text.trim_start_matches('\u{feff}').trim_start();
-    if !(text.starts_with("<?xml") || text.starts_with("<svg") || text.starts_with("<!--")) {
+    if !(text.starts_with("<?xml")
+        || text.starts_with("<svg")
+        || text.starts_with("<!DOCTYPE svg")
+        || text.starts_with("<!--"))
+    {
         return false;
     }
     text.to_ascii_lowercase().contains("<svg")
@@ -136,9 +148,17 @@ mod tests {
     fn future_format_extensions_stay_listed() {
         assert!(magic_matches(Format::Jxl, Some(Format::Jxl)));
         assert!(magic_matches(Format::Raw, Some(Format::Tiff)));
+        assert!(magic_matches(Format::Raw, None));
         assert!(magic_matches(Format::Heic, Some(Format::Avif)));
+        assert!(magic_matches(Format::Svg, Some(Format::Svg)));
+        assert!(!magic_matches(Format::Svg, None));
         assert!(!magic_matches(Format::Jpeg, None));
         assert!(!magic_matches(Format::Png, Some(Format::Video)));
         assert!(magic_matches(Format::Jpeg, Some(Format::Png)));
+    }
+
+    #[test]
+    fn svgz_is_a_gzip_signature() {
+        assert_eq!(magic_format(&[0x1F, 0x8B, 0x08, 0x00]), Some(Format::Svg));
     }
 }

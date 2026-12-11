@@ -1,6 +1,6 @@
 # 影像檢視器
 
-一個 Linux 優先、個人使用的 Rust 影像檢視器；v1 只假設 sRGB、單視窗，規格見 `docs/spec/v1.md`。
+一個 Linux 優先、個人使用的 Rust 影像檢視器；v1.1 只假設 sRGB、單視窗，規格見 `docs/spec/v1.md` 與 `docs/spec/v1.1.md`。
 
 ## Language
 
@@ -31,7 +31,7 @@ _Avoid_: sheet, slide
 _Avoid_: playback, animated video, player
 
 **Still**:
-只有一格、不隨時間推進也不換頁的 **ImageSource**；**Animation**、多頁文件（PDF）與影片 **Playback** 都不是 **Still**。
+只有一格、不隨時間推進也不換頁的 **ImageSource**；**Animation**、多頁文件（PDF、多頁 TIFF）與影片 **Playback** 都不是 **Still**。
 _Avoid_: static image, still frame, still image
 
 **Playback**:

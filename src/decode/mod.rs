@@ -1,11 +1,22 @@
-//! Decoder registry, probe and metadata for the v1 formats (spec §4.2).
+//! Decoder registry, probe and metadata (spec §4.2, v1.1 §4.2).
 
+#[cfg(feature = "avif")]
+mod avif;
+mod cancel;
 mod gif;
 mod image_static;
 mod jpeg;
+mod jxl;
 mod magic;
 mod metadata;
+mod pdf;
 mod png;
+#[cfg(feature = "psd")]
+mod psd;
+#[cfg(feature = "raw")]
+mod raw;
+mod subprocess;
+mod svg;
 mod tiff;
 mod webp;
 
@@ -13,8 +24,10 @@ use std::path::Path;
 
 use crate::core::{Format, Frame, ImageSource, Orientation, Size, ViewerError};
 
+pub use cancel::{bump as bump_cancel, generation as cancel_generation};
 pub use magic::{magic_format, magic_matches};
 pub use metadata::{normalize_exif, read_metadata, SourceMetadata};
+pub use subprocess::tool_available;
 
 /// Hard decoded-pixel ceiling: >375 MP is refused before allocating (spec §3.8).
 pub const MAX_PIXELS: u64 = 375_000_000;
@@ -22,13 +35,6 @@ pub const MAX_PIXELS: u64 = 375_000_000;
 /// Open the right ImageSource for a path, probing format + metadata.
 pub fn open_source(path: &Path) -> Result<(Box<dyn ImageSource>, SourceMetadata), ViewerError> {
     let format = probe_format(path)?;
-    if !format.is_v1() {
-        let stage = format.stage_hint().unwrap_or("v1.1");
-        return Err(ViewerError::Unavailable {
-            component: format.display_name(),
-            hint: stage,
-        });
-    }
     let metadata = read_metadata(path, format);
     let source: Box<dyn ImageSource> = match format {
         Format::Jpeg => Box::new(jpeg::JpegSource::open(path, metadata.clone())?),
@@ -39,7 +45,41 @@ pub fn open_source(path: &Path) -> Result<(Box<dyn ImageSource>, SourceMetadata)
             image_static::open(path, format, metadata.clone())?
         }
         Format::Tiff => tiff::open(path, metadata.clone())?,
-        _ => unreachable!("future formats handled above"),
+        Format::Jxl => jxl::open(path, metadata.clone())?,
+        Format::Svg => svg::open(path, metadata.clone())?,
+        Format::Pdf => {
+            if !pdf::available() {
+                return Err(ViewerError::unavailable_dependency("poppler-utils"));
+            }
+            pdf::open(path, metadata.clone())?
+        }
+        #[cfg(feature = "avif")]
+        Format::Avif => avif::open(path, metadata.clone())?,
+        #[cfg(feature = "psd")]
+        Format::Psd => psd::open(path, metadata.clone())?,
+        #[cfg(feature = "raw")]
+        Format::Raw => raw::open(path, metadata.clone())?,
+        #[cfg(not(feature = "avif"))]
+        Format::Avif => {
+            return Err(ViewerError::unavailable_build(Format::Avif, "feature:avif"));
+        }
+        #[cfg(not(feature = "psd"))]
+        Format::Psd => {
+            return Err(ViewerError::unavailable_build(Format::Psd, "feature:psd"));
+        }
+        #[cfg(not(feature = "raw"))]
+        Format::Raw => {
+            return Err(ViewerError::unavailable_build(Format::Raw, "feature:raw"));
+        }
+        Format::Heic | Format::Video => {
+            return Err(ViewerError::Unavailable {
+                component: format.display_name(),
+                hint: "v2",
+            });
+        }
+        Format::Unknown => {
+            return Err(ViewerError::corrupt("無法辨識檔案格式"));
+        }
     };
     Ok((source, metadata))
 }
@@ -51,10 +91,19 @@ pub fn probe_format(path: &Path) -> Result<Format, ViewerError> {
         .ok()
         .and_then(|head| magic::magic_format(&head));
     match (ext, magic) {
-        // A raw file is a TIFF container; the extension disambiguates it.
-        (Some(Format::Raw), Some(Format::Tiff)) => Ok(Format::Raw),
+        // RAW is probed by `rawler` at open time, not by magic bytes (§5.3).
+        (Some(Format::Raw), _) => Ok(Format::Raw),
         // HEIF containers share an ftyp brand; the extension picks HEIC.
         (Some(Format::Heic), Some(Format::Avif)) => Ok(Format::Heic),
+        // An AVIF with a `mif1` major brand still sniffs as HEIC; the
+        // extension keeps it AVIF (spec §5.3).
+        (Some(Format::Avif), Some(Format::Heic)) => Ok(Format::Avif),
+        // `.svgz` is gzip; the extension supplies the format (§5.3).
+        (Some(Format::Svg), None)
+            if read_head(path).is_ok_and(|h| h.starts_with(&[0x1F, 0x8B])) =>
+        {
+            Ok(Format::Svg)
+        }
         // Magic wins for v1 formats: a mislabelled file still opens.
         (_, Some(m)) if m.is_v1() => Ok(m),
         // A known future magic beats a wrong or missing extension.
@@ -124,6 +173,7 @@ pub(crate) fn meta(
     crate::core::SourceMeta {
         format,
         frame_count,
+        page: 0,
         delays,
         orientation,
         icc_profile,
@@ -161,6 +211,9 @@ pub fn decode_thumbnail(
     if format == Format::Jpeg {
         let (pixels, size) = jpeg::decode_scaled(path, max_dimension)?;
         return Ok((pixels, size, metadata.orientation));
+    }
+    if format == Format::Pdf {
+        return pdf::thumbnail(path, max_dimension);
     }
     let (mut source, _) = open_source(path)?;
     let req = crate::core::RenderRequest {

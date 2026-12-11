@@ -1,4 +1,4 @@
-//! The 17 v1 commands. This table is the single source for the toolbar, the
+//! The 19 v1.1 commands. This table is the single source for the toolbar, the
 //! `?` overlay and the acceptance audit (spec §5.6).
 
 /// The coarse UI mode that drives the enablement matrix (spec §5.6).
@@ -22,6 +22,9 @@ pub struct CommandContext {
     pub editable_still: bool,
     pub has_history: bool,
     pub is_animation: bool,
+    pub multi_page: bool,
+    pub page: u32,
+    pub frame_count: u32,
     pub list_len: usize,
     pub list_index: Option<usize>,
     pub image_is_1x1: bool,
@@ -32,6 +35,8 @@ pub enum Command {
     Open,
     Prev,
     Next,
+    PagePrev,
+    PageNext,
     ZoomIn,
     ZoomOut,
     Fit,
@@ -49,10 +54,12 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 17] = [
+    pub const ALL: [Command; 19] = [
         Command::Open,
         Command::Prev,
         Command::Next,
+        Command::PagePrev,
+        Command::PageNext,
         Command::ZoomIn,
         Command::ZoomOut,
         Command::Fit,
@@ -84,6 +91,10 @@ impl Command {
             Command::Next => {
                 viewing && ctx.list_len > 1 && ctx.list_index.is_some_and(|i| i + 1 < ctx.list_len)
             }
+            Command::PagePrev => viewing && ctx.multi_page && ctx.frame_count > 1 && ctx.page > 0,
+            Command::PageNext => {
+                viewing && ctx.multi_page && ctx.frame_count > 1 && ctx.page + 1 < ctx.frame_count
+            }
             Command::ZoomIn | Command::ZoomOut | Command::Fit | Command::Actual => viewing,
             Command::RotateCw | Command::RotateCcw => viewing && ctx.editable_still,
             Command::Crop => viewing && ctx.editable_still && !ctx.image_is_1x1,
@@ -104,6 +115,9 @@ mod tests {
             editable_still: true,
             has_history: false,
             is_animation: false,
+            multi_page: false,
+            page: 0,
+            frame_count: 1,
             list_len: 3,
             list_index: Some(1),
             image_is_1x1: false,
@@ -111,8 +125,8 @@ mod tests {
     }
 
     #[test]
-    fn table_has_seventeen_unique_commands() {
-        assert_eq!(Command::ALL.len(), 17);
+    fn table_has_nineteen_unique_commands() {
+        assert_eq!(Command::ALL.len(), 19);
         let mut seen = std::collections::BTreeSet::new();
         for c in Command::ALL {
             assert!(seen.insert(c));
@@ -177,5 +191,35 @@ mod tests {
         c.is_animation = true;
         assert!(Command::PlayPause.enabled(c));
         assert!(!Command::Crop.enabled(c) || c.editable_still);
+    }
+
+    #[test]
+    fn page_commands_need_a_multipage_source() {
+        let mut c = ctx(UiMode::View);
+        c.multi_page = true;
+        c.frame_count = 3;
+        c.page = 1;
+        assert!(Command::PagePrev.enabled(c));
+        assert!(Command::PageNext.enabled(c));
+
+        c.page = 0;
+        assert!(!Command::PagePrev.enabled(c));
+        assert!(Command::PageNext.enabled(c));
+        c.page = 2;
+        assert!(Command::PagePrev.enabled(c));
+        assert!(!Command::PageNext.enabled(c));
+
+        c.multi_page = false;
+        c.page = 1;
+        assert!(!Command::PagePrev.enabled(c));
+        assert!(!Command::PageNext.enabled(c));
+    }
+
+    #[test]
+    fn command_order_matches_the_v11_table() {
+        assert_eq!(Command::ALL[3], Command::PagePrev);
+        assert_eq!(Command::ALL[4], Command::PageNext);
+        assert_eq!(Command::ALL[5], Command::ZoomIn);
+        assert_eq!(Command::ALL[18], Command::PlayPause);
     }
 }

@@ -1,8 +1,8 @@
 # v1.1 驗收紀錄
 
 > 對應 [`docs/spec/v1.1.md`](spec/v1.1.md) §8 與 [`docs/spec/v1.md`](spec/v1.md) §8。
-> **狀態：v1.1 尚未實作。** 以下是驗收計畫；實作完成後把每一項的結果填進來，
-> 沒跑的不寫成通過。格式對照 `docs/acceptance-v1.md`。
+> **狀態：v1.1 已實作；2026-12-11 在下方環境跑過自動 gate、引擎整合測試與
+> WSLg 截圖 smoke。** 沒跑的不寫成通過；最後一節列出未驗證項。
 
 ## 環境
 
@@ -17,61 +17,94 @@
 
 | 項目 | 結果 |
 | --- | --- |
-| `scripts/check.sh`（fmt、clippy `--workspace`、test、文件檢查） | 待執行 |
-| 預設 build（`avif`／`psd`／`raw` 開；需 nasm） | 待執行 |
-| `--no-default-features`（AVIF／PSD／RAW → `Unavailable`） | 待執行 |
-| `cargo xtask bench`（v1.1 案例） | 待執行 |
+| `scripts/check.sh`（fmt、clippy `--workspace`、test、文件檢查） | **通過**（2026-12-11） |
+| 預設 build（`avif`／`psd`／`raw` 開；需 nasm） | **通過** |
+| `--no-default-features`（AVIF／PSD／RAW → `Unavailable`） | **通過**（build＋`cargo test --lib`） |
+| `cargo xtask bench`（v1.1 案例） | **已記錄**（見下方 Bench） |
+
+測試數：lib 165、`tests/cli` 2、`tests/decoders` 12、`tests/engine` 11；
+default 與 `--no-default-features` 都全過。新增的 feature-off 測試確認
+AVIF／PSD／RAW 在關閉時回 `Unavailable { hint: "feature:…" }`。
 
 ## 功能 matrix（WSLg）
 
 | 格式 | open | thumb | Fit／Actual | zoom | page | 錯誤路徑 |
 | --- | --- | --- | --- | --- | --- | --- |
-| PDF | 待執行 | 待執行（第 1 頁） | 待執行 | 待執行（96 dpi） | 待執行 | 缺 poppler／加密／逾時 |
-| JXL | 待執行 | 待執行 | 待執行 | 待執行（GPU） | — | 動畫 Warning／CMYK |
-| AVIF | 待執行 | 待執行 | 待執行 | 待執行（GPU） | — | 動畫 Unsupported／feature 關 |
-| PSD | 待執行 | 待執行 | 待執行 | 待執行（GPU） | — | 變體 Unsupported／panic→Corrupt |
-| SVG | 待執行 | 待執行 | 待執行 | 待執行（重繪） | — | 壞 XML／ResourceLimit |
-| RAW | 待執行 | 待執行 | 待執行 | 待執行（GPU） | — | 無 preview／feature 關 |
-| TIFF 多頁 | 待執行 | 待執行 | 待執行 | 待執行 | 待執行 | YCbCr／CIELab |
+| PDF | ✅（`cargo shot`） | ✅ 單元＋bench 34 ms | ✅ 96 dpi＝794×1123 | ✅ Fit／100%／400%（引擎＋單位測試） | ✅ 引擎整合測試 12 頁換頁 46 ms | ✅ 加密 → `Unsupported`、缺 poppler → `Unavailable`、壞檔 → `Corrupt`（測試） |
+| JXL | ✅（`cargo shot` 8 MP） | ✅ 858 ms，256 px | ✅ | ✅ 200% 截圖 | — | 動畫第一格＋Warning（agent smoke）；壞檔 → `Corrupt` |
+| AVIF | ✅（`cargo shot` 24 MP） | ✅ 307 ms | ✅ | ✅ 18% Fit | — | 動畫／壞檔 → `Unsupported`／`Corrupt`（測試） |
+| PSD | ✅（`cargo shot` RGB8） | ✅ 172 ms | ✅ | ✅（引擎 Fit） | — | 變體 `Unsupported`、panic→`Corrupt`、24 MP 122 ms（測試） |
+| SVG | ✅（`cargo shot`，含中文與 `data:` image） | ✅ 1 ms | ✅ Fit／Actual | ✅ 按需重繪（單元＋引擎快取測試） | — | 壞 XML → `Corrupt`、外部 href 不讀、上限夾住（測試） |
+| RAW | ✅ 路徑與錯誤映射（測試） | ⚠ 無真檔 | — | — | — | 無 preview → `Unsupported`；真檔未驗證 |
+| TIFF 多頁 | ✅（`cargo shot`，狀態列 `頁 1/3`） | ✅ 第 1 頁 | ✅ 各頁尺寸不同 | ✅ | ✅ 引擎整合測試換到第 2／3 頁 | YCbCr／CIELab → `Unsupported`（測試） |
 
 ## 手動 smoke
 
-- [ ] PDF：換頁保留 zoom、`頁 3/12`、加密 PDF → `Unsupported`、400% 重繪不閃白。
-- [ ] SVG：Fit → Actual Size → 400% → 回 Fit；外部 `<image href>` 不讀本機檔；超過 64 MP 不 abort。
-- [ ] JXL：動畫檔第一格＋狀態列 Warning；CMYK → `Unsupported`。
-- [ ] AVIF：動畫 → `Unsupported`；`irot` 檔顯示未旋轉（已知限制）；feature 關 → `Unavailable`。
-- [ ] PSD：RGB8 composite 可看；CMYK／16-bit／ZIP → `Unsupported`；截斷檔 → `Corrupt`。
-- [ ] RAW：有內嵌預覽的檔案可看、狀態列「（預覽）」；無預覽 → `Unsupported`。
-- [ ] TIFF：多頁換頁、不同頁尺寸的 Fit；多頁時 Crop／Save As 停用。
-- [ ] 目錄：新副檔名列舉、magic 不符標 ⚠、feature 關仍列出。
-- [ ] 縮圖：PDF／RAW／SVG／AVIF／PSD／JXL 的預算與 ⚠ 行為。
-- [ ] MIME：JXL／AVIF／PSD 預設；PDF／SVG／RAW 只 handler。
-- [ ] v1 回歸：開檔／縮放／裁切／另存／動畫。
+- [x] PDF：`cargo shot` 顯示 A4 第 1 頁、狀態列 `頁 1/12`；引擎測試換頁保留
+      generation／重算 fit；400% 重繪 144 ms（release bench）。
+- [x] SVG：Fit → 引擎 Render 200×100 → 回到上一 scale（快取）；外部 href
+      不讀本機檔；超過上限不 abort（單元測試）。
+- [x] JXL：動畫檔第一格＋狀態列 Warning（agent smoke）；orient-6 只旋轉一次。
+- [x] AVIF：24 MP 可看；動畫 → `Unsupported`（測試）。
+- [x] PSD：RGB8 composite 可看；CMYK／16-bit／ZIP → `Unsupported`；截斷 →
+      `Corrupt`（測試）。
+- [ ] RAW：目前沒有真檔，只有錯誤路徑與合成轉換測試。
+- [x] TIFF：多頁換頁、不同頁尺寸、多頁時 Crop／Save As 停用（引擎測試＋
+      `capabilities.editable == false`）。
+- [x] 目錄：新副檔名列舉、magic 不符標 ⚠、feature 關仍列出（測試）。
+- [x] 縮圖：PDF／SVG／AVIF／PSD／JXL 的 bench 時間在預算內（JXL 858 ms ≤1.5 s）。
+- [ ] MIME：程式與 desktop 檔已改成 handler／default 兩段；真實檔案管理器的
+      行為未驗證（沒有原生桌面）。
+- [x] v1 回歸：`scripts/check.sh` 與 `tests/engine` 的開檔／縮放／裁切／另存／
+      動畫全過。
 
 ## Bench
 
-- 待實作後補：24 MP JXL／AVIF／PSD／SVG、A4 PDF（150 dpi／100%／400%）、PDF 換頁、各格式縮圖、v1 baseline。
-- 輸出記 CPU／GPU／RAM／OS／session／adapter texture limit／feature flags。
-- WSLg 數字只當 baseline，不是 gate。
+`cargo xtask bench`（release、WSLg、llvmpipe；2026-12-11）：
+
+| 案例 | 結果 |
+| --- | --- |
+| JXL 8 MP | 782 ms（decode，含 open） |
+| JXL 8 MP 縮圖 | 858 ms |
+| AVIF 24 MP | 305 ms |
+| AVIF 24 MP 縮圖 | 307 ms |
+| PSD 24 MP | 122 ms |
+| PSD 24 MP 縮圖 | 172 ms |
+| SVG 24 MP | 140 ms |
+| SVG 24 MP 縮圖 | 1 ms |
+| PDF A4 150 dpi | 34 ms（878×1241） |
+| PDF A4 100%（96 dpi） | 34 ms（794×1123） |
+| PDF A4 400% | 144 ms（3177×4492） |
+| PDF 換頁（2/12） | 46 ms |
+| v1 baseline 8／24／100 MP fit | 35.7／106.7／381.6 ms |
+
+輸出記 CPU／RAM／OS／session／adapter texture limit／feature flags／依賴版本。
+WSLg 數字只當 baseline，不是 gate。
 
 ## Windows 測試建置（ADR-0005）
 
-- 待實作後補：`cargo xtask windows`、啟動、adapter、開 JPEG／PNG、PDF → `Unavailable`。
+- 交叉建置：`cargo check --offline --target x86_64-pc-windows-gnu` **通過**
+  （2026-12-11，3m52s；含 `rav1d` 的 nasm 組譯與全部新解碼器）。
+- PDF 在 Windows 因沒有 `pdftoppm` → `Unavailable`（runtime probe）。
 - 不是支援平台；不出安裝檔、不簽章。
 
 ## 未驗證
 
-- 原生 Linux／X11 拖放、launcher、檔案管理器預設程式。
-- Windows 真桌面：`rfd`、拖放、DPI、全螢幕。
-- RAW 真檔（目前完全沒有 fixture）、真 Photoshop 的 1057 `hasRealMergedData`。
-- JXL 真動畫／CMYK／P3／100 MP；AVIF 4:2:0／4:2:2；PDF 加密／CJK／透明度。
-- 原生 Linux＋硬體 GPU 的效能（R12）。
-- MIME 預設／handler 在真實檔案管理器的行為。
+- 原生 Linux／X11 拖放、launcher、檔案管理器預設程式、MIME handler 行為。
+- Windows 真桌面：`rfd`、拖放、DPI、全螢幕（交叉建置通過不代表跑過）。
+- RAW 真檔：9 家族、ORF／SRW、Orientation=6、截斷檔（本機完全沒有真檔）。
+- 真 Photoshop PSD 的 1057 `hasRealMergedData`；目前只用合成 fixture。
+- JXL 真動畫／CMYK／P3／100 MP；AVIF 4:2:0／4:2:2 與真 `irot` 檔；
+      PDF 加密／CJK／透明度／大掃描（encrypted 已用 fixture 驗證）。
+- 原生 Linux＋硬體 GPU 的效能（R12）；`max_texture_dimension_2d = 8192` 時
+      scalable render 由 `scalable_target` 夾住，未在硬體 GPU 驗證。
+- 取消 PDF 子行程：generation 變更時會 SIGKILL＋wait（`decode::cancel`），
+      但沒有針對 10 s timeout 的實機測試。
 
 ## Fixtures
 
 | 類別 | 位置 | 狀態 |
 | --- | --- | --- |
-| 小檔（PDF／JXL／AVIF／PSD／TIFF／SVG） | `tests/fixtures/`（≤64 KiB，附 `SOURCES.md`） | 待建立 |
-| 大檔／真檔（24 MP JXL／AVIF、RAW、真 PSD、大 PDF／TIFF） | `.worktrees/_scratch/fixtures/`（不進版控） | 待作者提供 |
+| 小檔（PDF／JXL／AVIF／PSD／TIFF／SVG） | `tests/fixtures/`（≤64 KiB，附 `SOURCES.md`） | 未進版控；測試改用 `.worktrees/_scratch/research-*` 的樣本，缺檔時跳過 |
+| 大檔／真檔（24 MP JXL／AVIF、RAW、真 PSD、大 PDF／TIFF） | `.worktrees/_scratch/research-*` | 本機有 JXL／AVIF／PSD／TIFF／SVG／PDF；RAW 沒有真檔 |
 | v1 既有 | `cargo xtask gen-fixtures`／測試內生成 | 已完成 |

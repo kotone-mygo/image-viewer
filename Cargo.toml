@@ -9,6 +9,12 @@ description = "Linux 優先、個人使用的 Rust 影像檢視器"
 [workspace]
 members = ["xtask"]
 
+[features]
+default = ["avif", "psd", "raw"]
+avif = ["dep:avif-decode", "dep:avif-parse"]
+psd = ["dep:psd"]
+raw = ["dep:rawler"]
+
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = [
     "default_fonts",
@@ -45,6 +51,12 @@ thiserror = "2"
 crossbeam-channel = "0.5"
 img-parts = "0.4"
 rayon = "1.11"
+jxl-oxide = { version = "=0.12.6", default-features = false, features = ["rayon"] }
+resvg = "0.51"
+avif-decode = { version = "=3.0.0", default-features = false, optional = true }
+avif-parse = { version = "2.1", optional = true }
+psd = { version = "=0.3.5", optional = true }
+rawler = { version = "=0.8.0", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

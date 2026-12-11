@@ -68,9 +68,12 @@ impl Format {
             Format::Pdf => &["pdf"],
             Format::Psd => &["psd", "psb"],
             Format::Svg => &["svg", "svgz"],
+            // `rawler::supported_extensions()` (0.8.0); core cannot depend on
+            // the optional crate, so the 29 names are mirrored here.
             Format::Raw => &[
-                "cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2", "pef", "srw", "raw", "rwl",
-                "kdc", "mrw", "x3f", "3fr", "erf", "mef", "mos", "iiq", "sr2",
+                "ari", "arw", "cr2", "cr3", "crm", "crw", "dcr", "dcs", "dng", "erf", "iiq", "kdc",
+                "mef", "mos", "mrw", "nef", "nrw", "orf", "ori", "pef", "raf", "raw", "rw2", "rwl",
+                "srw", "3fr", "fff", "x3f", "qtk",
             ],
             Format::Video => &[
                 "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "wmv", "flv", "ts",
@@ -134,8 +137,6 @@ impl Format {
     /// Stage that will add the decoder, for the `Unavailable` banner.
     pub fn stage_hint(self) -> Option<&'static str> {
         match self {
-            Format::Jxl | Format::Avif | Format::Pdf | Format::Psd | Format::Svg => Some("v1.1"),
-            Format::Raw => Some("v1.1（預覽）"),
             Format::Heic | Format::Video => Some("v2"),
             _ => None,
         }
@@ -382,6 +383,8 @@ pub struct Capabilities {
 pub struct SourceMeta {
     pub format: Format,
     pub frame_count: u32,
+    /// Current page: 0-based; always 0 for sources that are not `multi_page`.
+    pub page: u32,
     /// Only populated for Animation sources.
     pub delays: Vec<Duration>,
     pub orientation: Orientation,
@@ -418,11 +421,24 @@ impl Frame {
 
 pub trait ImageSource: Send {
     fn meta(&self) -> &SourceMeta;
+
+    /// Size / orientation / ICC of a page before decoding its pixels.
+    /// The default answers `meta().clone()` (spec §3.2).
+    fn page_meta(&mut self, _index: u32) -> Result<SourceMeta, ViewerError> {
+        Ok(self.meta().clone())
+    }
+
     fn frame(&mut self, index: u32, req: &RenderRequest) -> Result<Frame, ViewerError>;
 
     /// Raw EXIF TIFF block, when the decoder has one. Used by Save As
     /// (spec §6.5.3); it is an additive helper, not part of the required trait.
     fn raw_exif(&self) -> Option<Arc<[u8]>> {
+        None
+    }
+
+    /// One-shot status-bar warning raised after a successful open (spec §3.6).
+    /// Additive helper; non-v1.1 sources answer `None`.
+    fn warning(&self) -> Option<&'static str> {
         None
     }
 }
@@ -475,6 +491,23 @@ impl ViewerError {
         }
     }
 
+    /// Build-time component missing: this binary was compiled without a feature
+    /// (spec §3.6). `hint` is `feature:<name>` for the banner/log.
+    pub fn unavailable_build(format: Format, hint: &'static str) -> ViewerError {
+        ViewerError::Unavailable {
+            component: format.display_name(),
+            hint,
+        }
+    }
+
+    /// Runtime component missing: the tool is not installed (spec §3.6).
+    pub fn unavailable_dependency(component: &'static str) -> ViewerError {
+        ViewerError::Unavailable {
+            component,
+            hint: "install",
+        }
+    }
+
     /// One-line detail for the log; never contains pixels (spec §5.8).
     pub fn log_line(&self) -> String {
         match self {
@@ -503,8 +536,19 @@ impl ViewerError {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ViewRequest {
-    Fit { level: u32, target: Size },
-    Tiles { level: u32, rect: Rect, scale: f32 },
+    Fit {
+        level: u32,
+        target: Size,
+    },
+    Tiles {
+        level: u32,
+        rect: Rect,
+        scale: f32,
+    },
+    /// v1.1: scalable sources (SVG / PDF) render on demand at this pixel size.
+    Render {
+        target: Size,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,6 +597,10 @@ impl EncodeOptions {
 #[derive(Clone, Debug)]
 pub enum Event {
     Opened {
+        gen: Generation,
+        meta: SourceMeta,
+    },
+    PageChanged {
         gen: Generation,
         meta: SourceMeta,
     },

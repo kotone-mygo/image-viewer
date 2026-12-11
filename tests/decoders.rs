@@ -213,18 +213,67 @@ fn oversized_png_is_rejected_before_decode() {
 }
 
 #[test]
-fn future_formats_return_unavailable() {
+fn later_stage_formats_return_unavailable_and_bad_jxl_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.jxl");
     std::fs::write(&path, [0xFF, 0x0A, 0x00, 0x00]).unwrap();
     let error = decode::open_source(&path).err().unwrap();
-    assert!(matches!(
-        error,
-        ViewerError::Unavailable {
-            component: "JPEG XL",
-            hint: "v1.1"
+    assert!(matches!(error, ViewerError::Corrupt { .. }), "{error:?}");
+
+    // HEIC / video remain later-stage formats in v1.1.
+    let heic = dir.path().join("file.heic");
+    std::fs::write(&heic, b"\0\0\0\x18ftypheic\0\0\0\0").unwrap();
+    let error = decode::open_source(&heic).err().unwrap();
+    assert!(
+        matches!(
+            error,
+            ViewerError::Unavailable {
+                component: "HEIC",
+                hint: "v2"
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn optional_decoders_report_their_build_feature_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: &[(&str, &[u8], bool)] = &[
+        (
+            "f.avif",
+            b"\0\0\0\x18ftypavif\0\0\0\0",
+            cfg!(feature = "avif"),
+        ),
+        ("f.psd", b"8BPS\0\x01\0\0", cfg!(feature = "psd")),
+        ("f.cr2", b"II*\0\0\0\0\0", cfg!(feature = "raw")),
+    ];
+    for (name, bytes, enabled) in cases {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let result = decode::open_source(&path);
+        if *enabled {
+            // The fixture is intentionally malformed: it must fail as Corrupt /
+            // Unsupported, never as a missing build feature.
+            let error = result.err().expect("malformed fixture must not open");
+            assert!(
+                !matches!(
+                    error,
+                    ViewerError::Unavailable {
+                        hint,
+                        ..
+                    } if hint.starts_with("feature:")
+                ),
+                "{name}: {error:?}"
+            );
+        } else {
+            let error = result.err().expect("feature is off");
+            assert!(
+                matches!(error, ViewerError::Unavailable { hint, .. } if hint.starts_with("feature:")),
+                "{name}: {error:?}"
+            );
         }
-    ));
+    }
 }
 
 // ------------------------------------------------------------------ animation

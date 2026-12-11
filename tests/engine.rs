@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use image_viewer::app::Engine;
 use image_viewer::core::{
-    Edit, EncodeOptions, Event, Format, Generation, Rect, SaveRequest, Size, ThumbKey, ViewRequest,
+    Edit, EncodeOptions, Event, Format, Generation, Orientation, Rect, SaveRequest, Size, ThumbKey,
+    ViewRequest,
 };
 use image_viewer::decode;
 use image_viewer::settings::Paths;
@@ -426,6 +427,231 @@ fn scan_filters_and_marks_bad_magic() {
     assert_eq!(bad.format, None, "magic mismatch keeps the entry with ⚠");
     let good = entries.iter().find(|e| e.name == "a.png").unwrap();
     assert_eq!(good.format, Some(Format::Png));
+}
+
+/// Scratch fixtures are not versioned; tests that need a real file skip
+/// instead of failing on a fresh checkout (acceptance §Fixtures).
+fn scratch_fixture(rel: &str) -> Option<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".worktrees/_scratch")
+        .join(rel);
+    path.is_file().then_some(path)
+}
+
+#[test]
+fn multipage_tiff_switches_pages_with_per_page_meta() {
+    let Some(src) = scratch_fixture("research-tiff/fixtures/vary.tif") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(paths_for(dir.path()));
+    let (gen, meta) = open(&engine, &src);
+    assert_eq!(meta.frame_count, 3);
+    assert!(meta.capabilities.multi_page);
+    assert!(!meta.capabilities.editable, "multi-page TIFF is read-only");
+    assert_eq!(meta.size, Size::new(64, 64));
+
+    let second = engine.request_page(gen, 1);
+    assert!(second > gen, "page change bumps the generation");
+    let (page_gen, page_meta) = match wait_for(
+        &engine,
+        |event| matches!(event, Event::PageChanged { .. }),
+        "PageChanged",
+    ) {
+        Event::PageChanged { gen, meta } => (gen, meta),
+        _ => unreachable!(),
+    };
+    assert_eq!(page_gen, second);
+    assert_eq!(page_meta.page, 1);
+    assert_eq!(page_meta.size, Size::new(128, 96));
+    assert_eq!(page_meta.orientation, Orientation::Rotate90);
+
+    engine.reset_edits(second, page_meta.size, page_meta.orientation);
+    engine.request_view(
+        second,
+        ViewRequest::Fit {
+            level: 0,
+            target: page_meta.size,
+        },
+    );
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::DisplayReady { gen, .. } if *gen == second),
+        "DisplayReady",
+    ) {
+        Event::DisplayReady { pixels, size, .. } => {
+            assert_eq!(size, Size::new(128, 96));
+            assert_eq!(pixels.len(), 128 * 96 * 4);
+        }
+        _ => unreachable!(),
+    }
+
+    let third = engine.request_page(second, 2);
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::PageChanged { gen, .. } if *gen == third),
+        "PageChanged page 2",
+    ) {
+        Event::PageChanged { meta, .. } => {
+            assert_eq!(meta.page, 2);
+            assert_eq!(meta.size, Size::new(32, 200));
+            assert_eq!(meta.orientation, Orientation::Rotate180);
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(engine.request_page(third, 99), third);
+    let failure = wait_for(
+        &engine,
+        |event| matches!(event, Event::Failed { gen, .. } if *gen == third),
+        "out-of-range Failed",
+    );
+    assert!(matches!(failure, Event::Failed { .. }));
+}
+
+#[test]
+fn svg_renders_on_demand_at_the_requested_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(paths_for(dir.path()));
+    let src = dir.path().join("shape.svg");
+    std::fs::write(
+        &src,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50">
+<rect width="100" height="50" fill="#c00"/></svg>"##,
+    )
+    .unwrap();
+    let (gen, meta) = open(&engine, &src);
+    assert!(meta.capabilities.scalable_render);
+    assert!(!meta.capabilities.editable);
+    assert_eq!(meta.size, Size::new(100, 50));
+
+    engine.request_view(
+        gen,
+        ViewRequest::Render {
+            target: Size::new(200, 100),
+        },
+    );
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::DisplayReady { .. }),
+        "SVG DisplayReady",
+    ) {
+        Event::DisplayReady { size, pixels, .. } => {
+            assert_eq!(size, Size::new(200, 100));
+            assert_eq!(pixels.len(), 200 * 100 * 4);
+            assert!(pixels[0] > 150, "red rect is rendered");
+        }
+        _ => unreachable!(),
+    }
+
+    // A second scale is served by the current+previous scalable cache.
+    engine.request_view(
+        gen,
+        ViewRequest::Render {
+            target: Size::new(50, 25),
+        },
+    );
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::DisplayReady { .. }),
+        "SVG DisplayReady 2",
+    ) {
+        Event::DisplayReady { size, pixels, .. } => {
+            assert_eq!(size, Size::new(50, 25));
+            assert_eq!(pixels.len(), 50 * 25 * 4);
+        }
+        _ => unreachable!(),
+    }
+    // The previous target comes from the cache without decoding again.
+    engine.request_view(
+        gen,
+        ViewRequest::Render {
+            target: Size::new(200, 100),
+        },
+    );
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::DisplayReady { .. }),
+        "SVG cached DisplayReady",
+    ) {
+        Event::DisplayReady { size, .. } => assert_eq!(size, Size::new(200, 100)),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn pdf_pages_render_at_96_dpi_and_switch() {
+    let Some(src) = scratch_fixture("research-pdf/fixtures/pages12.pdf") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(paths_for(dir.path()));
+    let (gen, meta) = open(&engine, &src);
+    assert_eq!(meta.format, Format::Pdf);
+    assert_eq!(meta.frame_count, 12);
+    assert!(meta.capabilities.multi_page);
+    assert!(meta.capabilities.scalable_render);
+    assert!(!meta.capabilities.editable);
+    // A4 at 96 dpi (spec §3.2).
+    assert_eq!(meta.size, Size::new(794, 1123));
+
+    engine.request_view(gen, ViewRequest::Render { target: meta.size });
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::DisplayReady { .. }),
+        "PDF DisplayReady",
+    ) {
+        Event::DisplayReady { size, pixels, .. } => {
+            assert_eq!(size, meta.size);
+            assert_eq!(pixels.len(), (794 * 1123 * 4) as usize);
+        }
+        _ => unreachable!(),
+    }
+
+    let second = engine.request_page(gen, 2);
+    let changed = wait_for(
+        &engine,
+        |event| matches!(event, Event::PageChanged { gen, .. } if *gen == second),
+        "PDF PageChanged",
+    );
+    let page_meta = match changed {
+        Event::PageChanged { meta, .. } => meta,
+        _ => unreachable!(),
+    };
+    assert_eq!(page_meta.page, 2);
+    engine.reset_edits(second, page_meta.size, page_meta.orientation);
+    engine.request_view(
+        second,
+        ViewRequest::Render {
+            target: page_meta.size,
+        },
+    );
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::DisplayReady { gen, .. } if *gen == second),
+        "PDF DisplayReady page 2",
+    ) {
+        Event::DisplayReady { size, .. } => assert_eq!(size, page_meta.size),
+        _ => unreachable!(),
+    }
+
+    // Encrypted PDF: the open fails with Unsupported and no image is shown.
+    if let Some(encrypted) = scratch_fixture("research-pdf/fixtures/enc_aes256.pdf") {
+        let failed_gen = engine.open(encrypted);
+        let event = wait_for(
+            &engine,
+            |event| matches!(event, Event::Failed { gen, .. } if *gen == failed_gen),
+            "encrypted PDF Failed",
+        );
+        match event {
+            Event::Failed { error, .. } => {
+                assert!(matches!(
+                    error,
+                    image_viewer::core::ViewerError::Unsupported { .. }
+                ));
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 fn exif_block(width: u32, height: u32, orientation: u16) -> Vec<u8> {
