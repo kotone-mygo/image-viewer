@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use image_viewer::core::{Affine, DecodeQuality, RenderRequest, Size};
+use image_viewer::core::{Affine, DecodeQuality, Format, RenderRequest, Size};
 use image_viewer::render;
 
 const MIMES: &[&str] = &[
@@ -1073,6 +1073,7 @@ fn bench_v11() {
     }
     let cases: &[(&str, PathBuf)] = &[
         ("JXL 8 MP", scratch.join("research-jxl/gradient-8mp.jxl")),
+        ("JXL 24 MP", scratch.join("research-jxl/noise-24mp.jxl")),
         (
             "AVIF 24 MP",
             scratch.join("research-avif/fixtures/24mp-q60.avif"),
@@ -1167,6 +1168,19 @@ fn bench_pdf(scratch: PathBuf) {
             ),
             Err(error) => println!("- {label}: failed: {}", error.log_line()),
         }
+    }
+    let start = Instant::now();
+    match image_viewer::decode::decode_thumbnail(&a4, Format::Pdf, 256) {
+        Ok((rgba, size, _)) => match image_viewer::render::thumbnail_rgba(&rgba, size, 256) {
+            Ok((_, thumb)) => println!(
+                "- PDF thumbnail: {:.0} ms, {}x{}",
+                start.elapsed().as_secs_f64() * 1000.0,
+                thumb.w,
+                thumb.h
+            ),
+            Err(error) => println!("- PDF thumbnail: resize failed: {}", error.log_line()),
+        },
+        Err(error) => println!("- PDF thumbnail: failed: {}", error.log_line()),
     }
     if pages.is_file() {
         if let Ok((mut source, _)) = image_viewer::decode::open_source(&pages) {

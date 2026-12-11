@@ -230,6 +230,9 @@ pub struct ViewerApp {
     tile_order: VecDeque<TileKey>,
     tile_bytes: usize,
     tile_level: Option<u32>,
+    /// Target size of a tiled scalable render (SVG / PDF above the adapter
+    /// texture limit, spec §3.4).
+    scalable_tiles: Option<Size>,
     max_texture: usize,
     pending_fit: Option<ViewSig>,
     render_due: Option<(ViewSig, Instant)>,
@@ -335,6 +338,7 @@ impl ViewerApp {
             tile_order: VecDeque::new(),
             tile_bytes: 0,
             tile_level: None,
+            scalable_tiles: None,
             max_texture,
             pending_fit: None,
             render_due: None,
@@ -385,6 +389,7 @@ impl ViewerApp {
             capture: None,
         };
         app.applied_font = app.config.ui.font_size;
+        app.engine.set_max_texture(app.max_texture as u32);
         app.engine.set_show_hidden(app.config.ui.show_hidden);
         {
             let ctx = cc.egui_ctx.clone();
@@ -599,6 +604,7 @@ impl ViewerApp {
                     self.tile_bytes = 0;
                     self.tile_order.clear();
                     self.tile_level = None;
+                    self.scalable_tiles = None;
                     self.history.clear();
                     self.snapshot.clear();
                     self.display_tex_sig = None;
@@ -623,8 +629,12 @@ impl ViewerApp {
                     if gen != self.gen {
                         continue;
                     }
-                    let tile_size =
-                        render::tile_pixel_size(self.display_size().unwrap_or_default(), key);
+                    let tile_size = match self.scalable_tiles {
+                        Some(target) => render::tile_pixel_size(target, key),
+                        None => {
+                            render::tile_pixel_size(self.display_size().unwrap_or_default(), key)
+                        }
+                    };
                     let (w, h) = (tile_size.w, tile_size.h);
                     if let Some(tex) = upload(
                         ctx,
@@ -800,6 +810,7 @@ impl ViewerApp {
         self.tile_bytes = 0;
         self.tile_order.clear();
         self.tile_level = None;
+        self.scalable_tiles = None;
         self.history.clear();
         self.snapshot.clear();
         self.pan = Vec2::ZERO;
@@ -864,6 +875,11 @@ impl ViewerApp {
             }
             return;
         }
+        // A failed render must stop the progress indicator; a later view change
+        // retries through the normal debounce (spec §3.4 / v1 §5.7).
+        self.loading_since = None;
+        self.pending_fit = None;
+        self.render_due = None;
         // Directory scan failure keeps the old list (F14).
         if let ViewerError::Io { path, .. } = &error {
             let current_dir_failed = self.dir.as_ref() == Some(path);
@@ -912,6 +928,7 @@ impl ViewerApp {
         self.tiles.clear();
         self.tile_bytes = 0;
         self.tile_order.clear();
+        self.scalable_tiles = None;
         self.loading_since = None;
         self.render_due = None;
         self.playing = false;
@@ -1116,6 +1133,7 @@ impl ViewerApp {
 
     fn finish_close(&mut self, ctx: &egui::Context) {
         self.pending_close = false;
+        self.engine.shutdown();
         if self.config_dirty_at.take().is_some() {
             if let Err(error) = settings::save_config(&self.paths.config_path(), &self.config) {
                 tracing::warn!("config save failed: {error}");
@@ -1165,6 +1183,7 @@ impl ViewerApp {
                     self.modal = Some(Modal::ConfirmUnsaved(PendingAction::Close));
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 } else {
+                    self.engine.shutdown();
                     self.save_window_state(ctx);
                 }
             }
@@ -1233,11 +1252,6 @@ impl ViewerApp {
         if display.is_empty() || self.gen == 0 {
             return;
         }
-        if let Some(at) = self.resize_at {
-            if now.duration_since(at) < RESIZE_DEBOUNCE {
-                return;
-            }
-        }
         let ppp = ctx.pixels_per_point();
         let zoom = self.current_zoom(display, rect, ppp);
         self.clamp_pan(display, rect, ppp, zoom);
@@ -1248,6 +1262,11 @@ impl ViewerApp {
         {
             self.sync_scalable_view(now, display, zoom);
             return;
+        }
+        if let Some(at) = self.resize_at {
+            if now.duration_since(at) < RESIZE_DEBOUNCE {
+                return;
+            }
         }
         let target = Size::new(
             ((display.w as f32 * zoom).round() as u32).max(1),
@@ -1319,7 +1338,7 @@ impl ViewerApp {
             return;
         };
         let format = meta.format;
-        let target = render::scalable_target(format, display, zoom, self.max_texture as u32);
+        let target = render::scalable_target(format, display, zoom);
         let sig = ViewSig::Render { target };
         if self.display_tex_sig.as_ref() == Some(&sig) {
             self.loading_since = None;
@@ -1332,6 +1351,13 @@ impl ViewerApp {
             if !retry {
                 return;
             }
+        }
+        if self.last_sig.as_ref() == Some(&sig)
+            && self
+                .last_request_at
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2))
+        {
+            return;
         }
         match &self.render_due {
             Some((due, at)) if due == &sig => {
@@ -1346,7 +1372,15 @@ impl ViewerApp {
         }
         self.engine
             .request_view(self.gen, ViewRequest::Render { target });
+        let tiled = target.w as usize > self.max_texture || target.h as usize > self.max_texture;
+        // A new render replaces the previous tile set wholesale; the old fit
+        // texture stays visible until the first new tile arrives.
+        self.tiles.clear();
+        self.tile_bytes = 0;
+        self.tile_order.clear();
+        self.scalable_tiles = tiled.then_some(target);
         self.pending_fit = Some(sig);
+        self.last_sig = Some(ViewSig::Render { target });
         self.last_request_at = Some(now);
         self.render_due = None;
         self.loading_since.get_or_insert(now);
@@ -2660,12 +2694,26 @@ impl ViewerApp {
             .meta
             .as_ref()
             .is_some_and(|meta| meta.capabilities.scalable_render);
+        if let (true, Some(target)) = (scalable, self.scalable_tiles) {
+            self.paint_scalable_tiles(painter, image_rect, display, canvas, target);
+            return;
+        }
         let use_tiles = !scalable
             && (self.zoom != Zoom::Fit
                 || image_rect.width() as usize > self.max_texture
                 || image_rect.height() as usize > self.max_texture
                 || self.tile_level.is_some());
         if use_tiles {
+            // Keep the last complete texture underneath while tiles arrive, so
+            // a zoom or page change never flashes the checkerboard (§3.4).
+            if let Some(tex) = &self.display_tex {
+                painter.image(
+                    tex.id(),
+                    image_rect,
+                    ERect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
             let level = self.tile_level.unwrap_or_else(|| {
                 let target = Size::new(
                     ((display.w as f32 * zoom).round() as u32).max(1),
@@ -2713,6 +2761,68 @@ impl ViewerApp {
                 ERect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
+        }
+    }
+
+    /// Paint the 512² slices of a scalable render (spec §3.4). The previous
+    /// texture stays underneath until every visible tile has arrived.
+    fn paint_scalable_tiles(
+        &mut self,
+        painter: &egui::Painter,
+        image_rect: ERect,
+        display: Size,
+        canvas: ERect,
+        target: Size,
+    ) {
+        if let Some(tex) = &self.display_tex {
+            painter.image(
+                tex.id(),
+                image_rect,
+                ERect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        let visible = self.visible_display_rect(display, image_rect, canvas);
+        let sx = target.w as f32 / display.w.max(1) as f32;
+        let sy = target.h as f32 / display.h.max(1) as f32;
+        let rect = Rect::new(
+            (visible.x as f32 * sx).floor().max(0.0) as u32,
+            (visible.y as f32 * sy).floor().max(0.0) as u32,
+            ((visible.w as f32 * sx).ceil() as u32).max(1),
+            ((visible.h as f32 * sy).ceil() as u32).max(1),
+        )
+        .clamped_to(target);
+        let keys = render::visible_tile_keys(target, 0, rect);
+        let keep: HashSet<TileKey> = keys.iter().copied().collect();
+        for key in &keys {
+            if let Some((tex, _)) = self.tiles.get(key) {
+                let tile = render::tile_full_rect(target, *key);
+                let (x0, y0, x1, y1) = (tile.x, tile.y, tile.right(), tile.bottom());
+                let rect = ERect::from_min_max(
+                    egui::pos2(
+                        image_rect.min.x + (x0 as f32 / target.w as f32) * image_rect.width(),
+                        image_rect.min.y + (y0 as f32 / target.h as f32) * image_rect.height(),
+                    ),
+                    egui::pos2(
+                        image_rect.min.x + (x1 as f32 / target.w as f32) * image_rect.width(),
+                        image_rect.min.y + (y1 as f32 / target.h as f32) * image_rect.height(),
+                    ),
+                );
+                painter.image(
+                    tex.id(),
+                    rect,
+                    ERect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                self.tile_order.push_back(*key);
+            }
+        }
+        self.evict_tiles(&keep);
+        if keys.iter().all(|key| self.tiles.contains_key(key)) {
+            self.loading_since = None;
+            if matches!(self.pending_fit, Some(ViewSig::Render { .. })) {
+                self.display_tex_sig = self.pending_fit.take();
+            }
         }
     }
 
@@ -3254,12 +3364,6 @@ impl ViewerApp {
                                 .small()
                                 .color(theme::MUTED),
                         );
-                        let poppler = if crate::decode::tool_available("pdftoppm") {
-                            strings::POPPLER_READY
-                        } else {
-                            strings::POPPLER_MISSING
-                        };
-                        ui.label(RichText::new(poppler).small().color(theme::MUTED));
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -3305,14 +3409,14 @@ impl ViewerApp {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .min_width(620.0)
-            .max_width(620.0)
+            .min_width(760.0)
+            .max_width(760.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(560.0)
                     .show(ui, |ui| {
                         egui::Grid::new("help-grid")
-                            .num_columns(4)
+                            .num_columns(5)
                             .striped(true)
                             .min_col_width(72.0)
                             .spacing([18.0, 4.0])
@@ -3321,18 +3425,21 @@ impl ViewerApp {
                                 ui.strong(strings::HELP_SHORTCUT);
                                 ui.strong(strings::HELP_MOUSE_ENTRY);
                                 ui.strong(strings::PRESENTATION_SHORT);
+                                ui.strong(strings::HELP_ENABLED);
                                 ui.end_row();
                                 for cmd in Command::ALL {
                                     ui.label(strings::command_full(cmd));
                                     ui.label(strings::command_shortcut(cmd));
                                     ui.label(strings::command_mouse(cmd));
                                     ui.label(strings::command_short(cmd, self.playing));
+                                    ui.label(strings::command_when(cmd));
                                     ui.end_row();
                                 }
                                 ui.label(strings::OPEN_FOLDER);
                                 ui.label(strings::HELP_NONE);
                                 ui.label(strings::HELP_MOUSE_ONLY);
                                 ui.label("—");
+                                ui.label("Empty／View");
                                 ui.end_row();
                             });
                         ui.separator();
@@ -3516,7 +3623,7 @@ impl ViewerApp {
         }
         for neighbor in neighbors {
             let entry = &self.entries[neighbor];
-            if !entry.format.is_some_and(Format::is_v1) || self.previews.contains_key(&entry.path) {
+            if entry.format.is_none() || self.previews.contains_key(&entry.path) {
                 continue;
             }
             if self.prefetch_requested.contains(&entry.path) {

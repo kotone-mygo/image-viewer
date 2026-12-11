@@ -98,12 +98,12 @@ pub fn probe_format(path: &Path) -> Result<Format, ViewerError> {
         // An AVIF with a `mif1` major brand still sniffs as HEIC; the
         // extension keeps it AVIF (spec §5.3).
         (Some(Format::Avif), Some(Format::Heic)) => Ok(Format::Avif),
-        // `.svgz` is gzip; the extension supplies the format (§5.3).
-        (Some(Format::Svg), None)
-            if read_head(path).is_ok_and(|h| h.starts_with(&[0x1F, 0x8B])) =>
-        {
-            Ok(Format::Svg)
-        }
+        // SVG's loose (and gzip) magic only counts when the extension says SVG;
+        // an anonymous `.gz` is not an image (§5.3).
+        (_, Some(Format::Svg)) if ext != Some(Format::Svg) => match ext {
+            Some(known) if known != Format::Unknown => Ok(known),
+            _ => Err(ViewerError::corrupt("無法辨識檔案格式")),
+        },
         // Magic wins for v1 formats: a mislabelled file still opens.
         (_, Some(m)) if m.is_v1() => Ok(m),
         // A known future magic beats a wrong or missing extension.

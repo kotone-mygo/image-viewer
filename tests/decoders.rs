@@ -276,6 +276,16 @@ fn optional_decoders_report_their_build_feature_when_disabled() {
     }
 }
 
+#[test]
+fn anonymous_gzip_is_not_an_svg() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.gz");
+    // Gzip magic, no SVG extension: the gzip signature belongs to `.svgz`.
+    std::fs::write(&path, [0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0]).unwrap();
+    let error = decode::open_source(&path).err().expect("must fail");
+    assert!(matches!(error, ViewerError::Corrupt { .. }), "{error:?}");
+}
+
 // ------------------------------------------------------------------ animation
 
 fn make_gif(path: &Path, frames: &[[u8; 4]], delay_cs: u16) {

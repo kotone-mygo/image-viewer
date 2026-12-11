@@ -64,7 +64,7 @@ impl ImageSource for AvifSource {
 
     fn frame(&mut self, index: u32, _req: &RenderRequest) -> Result<Frame, ViewerError> {
         if index != 0 {
-            return Err(corrupt("AVIF has a single frame"));
+            return Err(ViewerError::internal("AVIF has a single frame"));
         }
         if let Some(frame) = self.frame.take() {
             return Ok(frame);
@@ -662,7 +662,7 @@ mod tests {
         let mut source = open_fixture(&path).expect("tiny opens again");
         assert!(matches!(
             source.frame(1, &full()),
-            Err(ViewerError::Corrupt { .. })
+            Err(ViewerError::Internal { .. })
         ));
     }
 

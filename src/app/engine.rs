@@ -193,6 +193,7 @@ pub struct Engine {
     thumbs: Sender<ThumbJob>,
     prefetch: Sender<PrefetchJob>,
     gen: Arc<AtomicU64>,
+    max_texture: Arc<AtomicU64>,
     view_seq: Mutex<u64>,
     scan_seq: Arc<AtomicU64>,
     show_hidden: Arc<AtomicBool>,
@@ -211,6 +212,7 @@ impl Engine {
         let (thumbs_tx, thumbs_rx) = bounded::<ThumbJob>(THUMB_CHANNEL);
         let (prefetch_tx, prefetch_rx) = bounded::<PrefetchJob>(2);
         let gen = Arc::new(AtomicU64::new(0));
+        let max_texture = Arc::new(AtomicU64::new(8192));
         let view_seq = Mutex::new(0);
         let scan_seq = Arc::new(AtomicU64::new(1));
         let show_hidden = Arc::new(AtomicBool::new(false));
@@ -227,6 +229,7 @@ impl Engine {
             let pending_page = pending_page.clone();
             let active_meta = active_meta.clone();
             let jobs_rx = jobs_rx;
+            let max_texture = max_texture.clone();
             std::thread::Builder::new()
                 .name("decode-lane".to_owned())
                 .spawn(move || {
@@ -237,6 +240,7 @@ impl Engine {
                         pending_open,
                         pending_page,
                         active_meta,
+                        max_texture,
                     );
                 })
                 .expect("spawn decode lane");
@@ -276,6 +280,7 @@ impl Engine {
             thumbs: thumbs_tx,
             prefetch: prefetch_tx,
             gen,
+            max_texture,
             view_seq,
             scan_seq,
             show_hidden,
@@ -359,6 +364,18 @@ impl Engine {
 
     pub fn set_show_hidden(&self, show: bool) {
         self.show_hidden.store(show, Ordering::SeqCst);
+    }
+
+    /// Adapter `max_texture_dimension_2d`; scalable renders above it are split
+    /// into 512² tiles (spec §3.4).
+    pub fn set_max_texture(&self, limit: u32) {
+        self.max_texture
+            .store(u64::from(limit).max(1), Ordering::SeqCst);
+    }
+
+    /// Cancel any in-flight external tool before the process exits (v1 §3.7).
+    pub fn shutdown(&self) {
+        decode::bump_cancel();
     }
 
     /// Scan a directory, invalidating any older scan (spec §3.3).
@@ -711,10 +728,19 @@ struct Active {
     pyramid: Option<Pyramid>,
     /// Current + previous scalable render, keyed by the requested target
     /// (spec §3.7). Page changes clear it.
-    renders: VecDeque<(Size, Size, Arc<Vec<u8>>)>,
+    renders: VecDeque<ScalableRender>,
+    max_texture: u64,
     current_frame: u32,
     last_target: Size,
     last_view: Option<ViewRequest>,
+}
+
+/// One cached scalable render: the requested target, the actual decoded size
+/// (the decoder may clamp) and the pixels (spec §3.7).
+struct ScalableRender {
+    requested: Size,
+    actual: Size,
+    pixels: Arc<Vec<u8>>,
 }
 
 fn decode_lane(
@@ -724,6 +750,7 @@ fn decode_lane(
     pending_open: Arc<Mutex<Option<(Generation, PathBuf)>>>,
     pending_page: Arc<Mutex<Option<(Generation, u32)>>>,
     active_meta: Arc<Mutex<Option<SourceMeta>>>,
+    max_texture: Arc<AtomicU64>,
 ) {
     let pool = match std::thread::available_parallelism() {
         Ok(n) => n.get().saturating_sub(2).max(1),
@@ -737,7 +764,14 @@ fn decode_lane(
     let mut active: Option<Active> = None;
     loop {
         if let Some((g, path)) = take_pending(&pending_open, gen.load(Ordering::SeqCst)) {
-            active = open_image(g, path, &events, &gen, &active_meta);
+            active = open_image(
+                g,
+                path,
+                &events,
+                &gen,
+                &active_meta,
+                max_texture.load(Ordering::SeqCst),
+            );
         }
         if let Some((g, page)) = take_pending_page(&pending_page, gen.load(Ordering::SeqCst)) {
             if let Some(image) = active.as_mut() {
@@ -748,7 +782,14 @@ fn decode_lane(
             return;
         };
         if let Some((g, path)) = take_pending(&pending_open, gen.load(Ordering::SeqCst)) {
-            active = open_image(g, path, &events, &gen, &active_meta);
+            active = open_image(
+                g,
+                path,
+                &events,
+                &gen,
+                &active_meta,
+                max_texture.load(Ordering::SeqCst),
+            );
             if job.gen != g {
                 continue;
             }
@@ -767,7 +808,14 @@ fn decode_lane(
         match job.kind {
             JobKind::Open { path } => {
                 if active.as_ref().map(|a| a.gen) != Some(job.gen) {
-                    active = open_image(job.gen, path, &events, &gen, &active_meta);
+                    active = open_image(
+                        job.gen,
+                        path,
+                        &events,
+                        &gen,
+                        &active_meta,
+                        max_texture.load(Ordering::SeqCst),
+                    );
                 }
             }
             JobKind::Page { page } => {
@@ -820,6 +868,7 @@ fn open_image(
     events: &EventSink,
     gen: &AtomicU64,
     active_meta: &Mutex<Option<SourceMeta>>,
+    max_texture: u64,
 ) -> Option<Active> {
     if gen.load(Ordering::SeqCst) != gen_at_open {
         return None;
@@ -933,6 +982,7 @@ fn open_image(
         page: 0,
         pyramid,
         renders: VecDeque::new(),
+        max_texture,
         current_frame: 0,
         last_target: target,
         last_view: None,
@@ -1001,6 +1051,12 @@ fn change_page(
     image.renders.clear();
     image.current_frame = 0;
     image.last_view = None;
+    tracing::info!(
+        page = page + 1,
+        pages = meta.frame_count,
+        format = meta.format.display_name(),
+        "page changed"
+    );
     *active_meta.lock().unwrap() = Some(meta.clone());
     events.send(InternalEvent::PageChanged {
         gen: gen_at_page,
@@ -1145,17 +1201,19 @@ fn render_view(
         ViewRequest::Render { target } => {
             image.last_target = target;
             image.last_view = Some(view);
-            if let Some((_, size, pixels)) = image
+            if let Some(cached) = image
                 .renders
                 .iter()
-                .find(|(requested, _, _)| *requested == target)
+                .find(|cached| cached.requested == target)
             {
-                events.send(InternalEvent::DisplayReady {
-                    gen: image.gen,
+                send_scalable_frame(
+                    image,
                     seq,
-                    pixels: pixels.clone(),
-                    size: *size,
-                });
+                    cached.actual,
+                    cached.pixels.clone(),
+                    events,
+                    gen,
+                );
                 return;
             }
             let request = crate::core::RenderRequest {
@@ -1194,18 +1252,62 @@ fn render_view(
                 return;
             }
             let pixels = Arc::new(frame.rgba8);
-            image.renders.push_back((target, size, pixels.clone()));
-            let bytes = |cache: &VecDeque<(Size, Size, Arc<Vec<u8>>)>| -> usize {
-                cache.iter().map(|(_, _, pixels)| pixels.len()).sum()
+            image.renders.push_back(ScalableRender {
+                requested: target,
+                actual: size,
+                pixels: pixels.clone(),
+            });
+            let bytes = |cache: &VecDeque<ScalableRender>| -> usize {
+                cache.iter().map(|cached| cached.pixels.len()).sum()
             };
             while image.renders.len() > 2 || bytes(&image.renders) > render::DECODED_BUDGET {
                 image.renders.pop_front();
             }
-            events.send(InternalEvent::DisplayReady {
+            send_scalable_frame(image, seq, size, pixels, events, gen);
+        }
+    }
+}
+
+/// Send a scalable render as one texture, or as 512² tiles when it exceeds the
+/// adapter limit (spec §3.4).
+fn send_scalable_frame(
+    image: &Active,
+    seq: u64,
+    size: Size,
+    pixels: Arc<Vec<u8>>,
+    events: &EventSink,
+    gen: &AtomicU64,
+) {
+    if u64::from(size.w) <= image.max_texture && u64::from(size.h) <= image.max_texture {
+        events.send(InternalEvent::DisplayReady {
+            gen: image.gen,
+            seq,
+            pixels,
+            size,
+        });
+        return;
+    }
+    let cols = size.w.div_ceil(render::TILE);
+    let rows = size.h.div_ceil(render::TILE);
+    let stride = size.w as usize * 4;
+    for y in 0..rows {
+        for x in 0..cols {
+            if gen.load(Ordering::SeqCst) != image.gen {
+                return;
+            }
+            let key = TileKey { level: 0, x, y };
+            let rect = render::tile_full_rect(size, key);
+            let mut tile = Vec::with_capacity(rect.area() as usize * 4);
+            for row in rect.y..rect.bottom() {
+                let start = row as usize * stride + rect.x as usize * 4;
+                let end = start + rect.w as usize * 4;
+                tile.extend_from_slice(&pixels[start..end]);
+            }
+            events.send(InternalEvent::TileReady {
                 gen: image.gen,
                 seq,
-                pixels,
-                size,
+                key,
+                pixels: Arc::new(tile),
             });
         }
     }

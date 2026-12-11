@@ -56,6 +56,7 @@ pub const CROP_H: &str = "H";
 pub const HELP_COMMAND: &str = "指令";
 pub const HELP_SHORTCUT: &str = "快捷鍵";
 pub const HELP_MOUSE_ENTRY: &str = "滑鼠入口";
+pub const HELP_ENABLED: &str = "啟用條件";
 pub const HELP_SHORT: &str = "短標籤";
 pub const HELP_NONE: &str = "（無）";
 pub const HELP_MOUSE_ONLY: &str = "清單標頭、空狀態";
@@ -77,8 +78,6 @@ pub const SHOW_HIDDEN_LABEL: &str = "顯示隱藏檔";
 pub const CACHE_PATH: &str = "快取路徑";
 pub const LOG_PATH: &str = "日誌路徑";
 pub const FONT_LICENSE: &str = "字型授權：SIL Open Font License 1.1（Noto Sans TC 子集）";
-pub const POPPLER_READY: &str = "poppler-utils：已安裝（PDF）";
-pub const POPPLER_MISSING: &str = "poppler-utils：未安裝（PDF 無法開啟）";
 pub const HELP_AUDIT: &str = "每個鍵盤動作都有滑鼠入口；本表與工具列、Command::ALL 同源。";
 pub const HELP_MOUSE: &str = "全域滑鼠規則";
 pub const HELP_MOUSE_LINES: &[&str] = &[
@@ -185,6 +184,26 @@ pub fn command_mouse(command: Command) -> &'static str {
     }
 }
 
+/// Enablement summary for the `?` overlay (spec §5.6).
+pub fn command_when(command: Command) -> &'static str {
+    match command {
+        Command::Open | Command::Fullscreen | Command::Help | Command::Settings => "Empty／View",
+        Command::Prev => "View；清單有上一張",
+        Command::Next => "View；清單有下一張",
+        Command::PagePrev => "View；multi_page；非第一頁",
+        Command::PageNext => "View；multi_page；非最後一頁",
+        Command::ZoomIn
+        | Command::ZoomOut
+        | Command::Fit
+        | Command::Actual
+        | Command::ToggleList => "View",
+        Command::RotateCw | Command::RotateCcw => "View；可編輯 Still",
+        Command::Crop => "View；可編輯 Still；非 1×1",
+        Command::Undo | Command::SaveAs => "View；可編輯 Still；有編輯",
+        Command::PlayPause => "View；Animation",
+    }
+}
+
 pub fn command_tooltip(command: Command) -> String {
     format!("{}（{}）", command_full(command), command_shortcut(command))
 }
@@ -255,21 +274,22 @@ pub fn open_banner_first(name: &str, error: &crate::core::ViewerError) -> (Strin
             } else {
                 *actual
             };
-            let _ = limit;
-            (
-                format!("無法開啟 {name}：影像過大（{mp} MP，上限 375 MP）。"),
-                Some("請先縮小影像再開啟。".to_owned()),
-            )
+            let first = if limit.contains("MP") {
+                format!("無法開啟 {name}：影像過大（{mp} MP，上限 {limit}）。")
+            } else {
+                format!("無法開啟 {name}：影像過大（超過 {limit}）。")
+            };
+            (first, Some("請先縮小影像再開啟。".to_owned()))
         }
         ViewerError::External {
             tool, status: code, ..
-        } => (
-            format!(
-                "無法開啟 {name}：{tool} 失敗（結束碼 {}）。",
-                code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
-            ),
-            Some("詳情見日誌。".to_owned()),
-        ),
+        } => {
+            let first = match code {
+                Some(code) => format!("無法開啟 {name}：{tool} 失敗（結束碼 {code}）。"),
+                None => format!("無法開啟 {name}：{tool} 逾時。"),
+            };
+            (first, Some("詳情見日誌。".to_owned()))
+        }
         ViewerError::Io { kind, .. } => (
             format!("無法開啟 {name}：{}。", io_reason(*kind, false)),
             Some("請確認檔案存在與權限。".to_owned()),
@@ -360,5 +380,26 @@ mod command_tests {
             assert!(!command_mouse(command).is_empty());
             assert!(command_tooltip(command).contains(command_full(command)));
         }
+    }
+
+    #[test]
+    fn banners_distinguish_timeout_and_memory_limits() {
+        use crate::core::{Format, ViewerError};
+        let timeout = ViewerError::External {
+            tool: "pdftoppm",
+            status: None,
+            stderr_tail: "timeout".to_owned(),
+        };
+        assert!(open_banner_first("a.pdf", &timeout).0.contains("逾時"));
+        let memory = ViewerError::ResourceLimit {
+            limit: "1.5 GB",
+            actual: 2_000_000_000,
+        };
+        let (first, _) = open_banner_first("a.psd", &memory);
+        assert!(first.contains("1.5 GB") && !first.contains("375 MP"));
+        let unavailable = ViewerError::unavailable_build(Format::Avif, "feature:avif");
+        let (first, second) = open_banner_first("a.avif", &unavailable);
+        assert!(first.contains("此 build 未包含 AVIF"));
+        assert!(second.unwrap().contains("--features avif"));
     }
 }

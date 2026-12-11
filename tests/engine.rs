@@ -579,6 +579,42 @@ fn svg_renders_on_demand_at_the_requested_target() {
 }
 
 #[test]
+fn scalable_render_above_the_texture_limit_is_tiled() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(paths_for(dir.path()));
+    engine.set_max_texture(128);
+    let src = dir.path().join("wide.svg");
+    std::fs::write(
+        &src,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="#0a0"/></svg>"##,
+    )
+    .unwrap();
+    let (gen, _) = open(&engine, &src);
+    engine.request_view(
+        gen,
+        ViewRequest::Render {
+            target: Size::new(600, 300),
+        },
+    );
+    let mut keys = std::collections::BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for event in engine.poll() {
+            if let Event::TileReady { gen: g, key, .. } = event {
+                assert_eq!(g, gen);
+                keys.insert((key.x, key.y));
+            }
+        }
+        if keys.len() == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "tiles timed out: {keys:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(keys.into_iter().collect::<Vec<_>>(), vec![(0, 0), (1, 0)]);
+}
+
+#[test]
 fn pdf_pages_render_at_96_dpi_and_switch() {
     let Some(src) = scratch_fixture("research-pdf/fixtures/pages12.pdf") else {
         return;

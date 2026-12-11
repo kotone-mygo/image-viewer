@@ -31,16 +31,16 @@ pub const PDF_MAX_DPI: f32 = 600.0;
 pub const PDF_ACTUAL_DPI: f32 = 96.0;
 
 /// Target pixel size for a scalable render: Actual Size × zoom, then clamped
-/// to the format cap, the 64 MP budget and the adapter texture limit. The GPU
-/// upscales whatever the cap removed (spec §3.4).
-pub fn scalable_target(format: Format, display: Size, zoom: f32, texture_limit: u32) -> Size {
+/// to the format cap and the 64 MP budget. Results above the adapter texture
+/// limit are split into 512² tiles by the engine (spec §3.4).
+pub fn scalable_target(format: Format, display: Size, zoom: f32) -> Size {
     let mut scale = zoom.max(0.000_1);
     if format == Format::Pdf {
         scale = scale.min(PDF_MAX_DPI / PDF_ACTUAL_DPI);
     }
     let mut w = (display.w as f32 * scale).round().max(1.0);
     let mut h = (display.h as f32 * scale).round().max(1.0);
-    let edge_cap = SCALABLE_MAX_EDGE.min(texture_limit.max(1)) as f32;
+    let edge_cap = SCALABLE_MAX_EDGE as f32;
     let edge = w.max(h);
     if edge > edge_cap {
         let factor = edge_cap / edge;
@@ -582,20 +582,20 @@ mod tests {
     fn scalable_target_tracks_zoom_and_caps() {
         let display = Size::new(1000, 500);
         assert_eq!(
-            scalable_target(Format::Svg, display, 2.0, 8192),
+            scalable_target(Format::Svg, display, 2.0),
             Size::new(2000, 1000)
         );
-        // Adapter texture limit caps the render; the GPU upscales the rest.
+        // The 16,384-edge cap applies; tiling happens later.
         assert_eq!(
-            scalable_target(Format::Svg, display, 16.0, 8192),
-            Size::new(8192, 4096)
+            scalable_target(Format::Svg, Size::new(1000, 1), 32.0),
+            Size::new(16384, 16)
         );
         // The 64 MP budget also caps a square render.
-        let big = scalable_target(Format::Svg, Size::new(20000, 20000), 1.0, 32768);
+        let big = scalable_target(Format::Svg, Size::new(20000, 20000), 1.0);
         assert!(big.area() <= SCALABLE_MAX_PIXELS);
         // PDF is capped at 600 dpi, i.e. 6.25× the 96 dpi page.
         assert_eq!(
-            scalable_target(Format::Pdf, Size::new(794, 1123), 16.0, 8192),
+            scalable_target(Format::Pdf, Size::new(794, 1123), 16.0),
             Size::new(
                 (794.0f32 * 6.25).round() as u32,
                 (1123.0f32 * 6.25).round() as u32

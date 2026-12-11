@@ -22,7 +22,7 @@
 | `--no-default-features`（AVIF／PSD／RAW → `Unavailable`） | **通過**（build＋`cargo test --lib`） |
 | `cargo xtask bench`（v1.1 案例） | **已記錄**（見下方 Bench） |
 
-測試數：lib 165、`tests/cli` 2、`tests/decoders` 12、`tests/engine` 11；
+測試數：lib 165、`tests/cli` 2、`tests/decoders` 13、`tests/engine` 12；
 default 與 `--no-default-features` 都全過。新增的 feature-off 測試確認
 AVIF／PSD／RAW 在關閉時回 `Unavailable { hint: "feature:…" }`。
 
@@ -34,7 +34,7 @@ AVIF／PSD／RAW 在關閉時回 `Unavailable { hint: "feature:…" }`。
 | JXL | ✅（`cargo shot` 8 MP） | ✅ 858 ms，256 px | ✅ | ✅ 200% 截圖 | — | 動畫第一格＋Warning（agent smoke）；壞檔 → `Corrupt` |
 | AVIF | ✅（`cargo shot` 24 MP） | ✅ 307 ms | ✅ | ✅ 18% Fit | — | 動畫／壞檔 → `Unsupported`／`Corrupt`（測試） |
 | PSD | ✅（`cargo shot` RGB8） | ✅ 172 ms | ✅ | ✅（引擎 Fit） | — | 變體 `Unsupported`、panic→`Corrupt`、24 MP 122 ms（測試） |
-| SVG | ✅（`cargo shot`，含中文與 `data:` image） | ✅ 1 ms | ✅ Fit／Actual | ✅ 按需重繪（單元＋引擎快取測試） | — | 壞 XML → `Corrupt`、外部 href 不讀、上限夾住（測試） |
+| SVG | ✅（`cargo shot`，含中文與 `data:` image） | ✅ 1 ms | ✅ Fit／Actual | ✅ 按需重繪；>8192 切 512² tile（12000×400 `cargo shot`） | — | 壞 XML → `Corrupt`、外部 href 不讀、上限夾住（測試） |
 | RAW | ✅ 路徑與錯誤映射（測試） | ⚠ 無真檔 | — | — | — | 無 preview → `Unsupported`；真檔未驗證 |
 | TIFF 多頁 | ✅（`cargo shot`，狀態列 `頁 1/3`） | ✅ 第 1 頁 | ✅ 各頁尺寸不同 | ✅ | ✅ 引擎整合測試換到第 2／3 頁 | YCbCr／CIELab → `Unsupported`（測試） |
 
@@ -43,7 +43,8 @@ AVIF／PSD／RAW 在關閉時回 `Unavailable { hint: "feature:…" }`。
 - [x] PDF：`cargo shot` 顯示 A4 第 1 頁、狀態列 `頁 1/12`；引擎測試換頁保留
       generation／重算 fit；400% 重繪 144 ms（release bench）。
 - [x] SVG：Fit → 引擎 Render 200×100 → 回到上一 scale（快取）；外部 href
-      不讀本機檔；超過上限不 abort（單元測試）。
+      不讀本機檔；超過上限不 abort；12000×400 在 8192 texture 上限下切成
+      512² tile 並顯示（`cargo shot`）。
 - [x] JXL：動畫檔第一格＋狀態列 Warning（agent smoke）；orient-6 只旋轉一次。
 - [x] AVIF：24 MP 可看；動畫 → `Unsupported`（測試）。
 - [x] PSD：RGB8 composite 可看；CMYK／16-bit／ZIP → `Unsupported`；截斷 →
@@ -64,17 +65,20 @@ AVIF／PSD／RAW 在關閉時回 `Unavailable { hint: "feature:…" }`。
 
 | 案例 | 結果 |
 | --- | --- |
-| JXL 8 MP | 782 ms（decode，含 open） |
-| JXL 8 MP 縮圖 | 858 ms |
-| AVIF 24 MP | 305 ms |
-| AVIF 24 MP 縮圖 | 307 ms |
-| PSD 24 MP | 122 ms |
-| PSD 24 MP 縮圖 | 172 ms |
-| SVG 24 MP | 140 ms |
+| JXL 8 MP | 893 ms（decode，含 open） |
+| JXL 8 MP 縮圖 | 822 ms |
+| JXL 24 MP（noise-24mp） | 1730 ms（target 1500；WSL baseline，偏緊） |
+| JXL 24 MP 縮圖 | 1598 ms（budget 1500；同上） |
+| AVIF 24 MP | 296 ms |
+| AVIF 24 MP 縮圖 | 325 ms |
+| PSD 24 MP | 137 ms |
+| PSD 24 MP 縮圖 | 191 ms |
+| SVG 24 MP | 151 ms |
 | SVG 24 MP 縮圖 | 1 ms |
-| PDF A4 150 dpi | 34 ms（878×1241） |
-| PDF A4 100%（96 dpi） | 34 ms（794×1123） |
-| PDF A4 400% | 144 ms（3177×4492） |
+| PDF A4 150 dpi | 45 ms（878×1241） |
+| PDF A4 100%（96 dpi） | 35 ms（794×1123） |
+| PDF A4 400% | 156 ms（3177×4492） |
+| PDF 縮圖 | 21 ms（182×256） |
 | PDF 換頁（2/12） | 46 ms |
 | v1 baseline 8／24／100 MP fit | 35.7／106.7／381.6 ms |
 
@@ -96,10 +100,12 @@ WSLg 數字只當 baseline，不是 gate。
 - 真 Photoshop PSD 的 1057 `hasRealMergedData`；目前只用合成 fixture。
 - JXL 真動畫／CMYK／P3／100 MP；AVIF 4:2:0／4:2:2 與真 `irot` 檔；
       PDF 加密／CJK／透明度／大掃描（encrypted 已用 fixture 驗證）。
-- 原生 Linux＋硬體 GPU 的效能（R12）；`max_texture_dimension_2d = 8192` 時
-      scalable render 由 `scalable_target` 夾住，未在硬體 GPU 驗證。
+- 原生 Linux＋硬體 GPU 的效能與 tile 切分（R12）；只在 8192 的 llvmpipe
+      驗證過。
 - 取消 PDF 子行程：generation 變更時會 SIGKILL＋wait（`decode::cancel`），
       但沒有針對 10 s timeout 的實機測試。
+- 記憶體 1.5 GB 總量：各層（Pyramid、scalable cache、PDF page cache、
+      JXL tracker）各自有上限，沒有跨層共用會計，未做壓力驗證。
 
 ## Fixtures
 

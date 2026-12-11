@@ -134,14 +134,6 @@ impl Format {
         }
     }
 
-    /// Stage that will add the decoder, for the `Unavailable` banner.
-    pub fn stage_hint(self) -> Option<&'static str> {
-        match self {
-            Format::Heic | Format::Video => Some("v2"),
-            _ => None,
-        }
-    }
-
     /// Default output extension when the user does not type one (spec §6.5.4).
     pub fn default_save_extension(self) -> &'static str {
         match self {
