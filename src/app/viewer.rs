@@ -1345,6 +1345,22 @@ impl ViewerApp {
             .map(|at| now.duration_since(at) > VIEW_RETRY)
             .unwrap_or(true);
         if self.last_sig.as_ref() != Some(&sig) || (missing && retry) {
+            // Zoom/pan churn: render the visible tiles once the view settles
+            // (spec v1.2 §3.4 step 7). The first tile set is not delayed.
+            if !self.tiles.is_empty() {
+                match &self.render_due {
+                    Some((due, at)) if due == &sig => {
+                        if now.duration_since(*at) < RENDER_DEBOUNCE {
+                            return;
+                        }
+                    }
+                    _ => {
+                        self.render_due = Some((sig, now));
+                        return;
+                    }
+                }
+            }
+            self.render_due = None;
             self.engine.request_view(
                 self.gen,
                 ViewRequest::Tiles {
