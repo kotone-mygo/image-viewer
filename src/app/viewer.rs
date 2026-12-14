@@ -28,6 +28,8 @@ const MAX_ZOOM: f32 = 16.0;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
 const CONFIG_DEBOUNCE: Duration = Duration::from_millis(500);
 const STATE_DEBOUNCE: Duration = Duration::from_secs(1);
+/// Focus rescan throttle (spec v1.2 §5.3).
+const FOCUS_SCAN_THROTTLE: Duration = Duration::from_secs(60);
 const STATUS_TTL: Duration = Duration::from_secs(5);
 const VIEW_RETRY: Duration = Duration::from_millis(150);
 const RENDER_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -242,6 +244,7 @@ pub struct ViewerApp {
     thumb_cache_warned: bool,
     last_focused: bool,
     rescan_at: Option<Instant>,
+    last_scan: Option<Instant>,
 
     crop: Option<CropState>,
     modal: Option<Modal>,
@@ -348,6 +351,7 @@ impl ViewerApp {
             thumb_cache_warned: false,
             last_focused: false,
             rescan_at: None,
+            last_scan: None,
             crop: None,
             modal: None,
             dialog: None,
@@ -1047,6 +1051,7 @@ impl ViewerApp {
 
     fn rescan(&mut self) {
         if let Some(dir) = self.dir.clone() {
+            self.last_scan = Some(Instant::now());
             self.engine.open_dir(dir);
         }
     }
@@ -3733,7 +3738,14 @@ impl eframe::App for ViewerApp {
         // Focus refresh with a 500 ms debounce (spec §5.3).
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         if focused && !self.last_focused {
-            self.rescan_at = Some(now + Duration::from_millis(500));
+            // Debounce focus churn, but do not rescan more than once a minute
+            // (spec v1.2 §5.3).
+            let throttled = self
+                .last_scan
+                .is_some_and(|at| now.duration_since(at) < FOCUS_SCAN_THROTTLE);
+            if !throttled {
+                self.rescan_at = Some(now + Duration::from_millis(500));
+            }
         }
         self.last_focused = focused;
         if let Some(at) = self.rescan_at {
