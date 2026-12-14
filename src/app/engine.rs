@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -195,6 +195,10 @@ pub struct Engine {
     max_texture: Arc<AtomicU64>,
     view_seq: Mutex<u64>,
     scan_seq: Arc<AtomicU64>,
+    /// Mirror of the decode lane's pixel usage, read by the prefetch and save
+    /// workers so their allocations count against the same 512 MB budget
+    /// (spec v1.2 §3.5).
+    budget: Arc<AtomicUsize>,
     show_hidden: Arc<AtomicBool>,
     pending_open: Arc<Mutex<Option<(Generation, PathBuf)>>>,
     pending_page: Arc<Mutex<Option<(Generation, u32)>>>,
@@ -213,6 +217,7 @@ impl Engine {
         let gen = Arc::new(AtomicU64::new(0));
         let max_texture = Arc::new(AtomicU64::new(8192));
         let prepared: Arc<Mutex<VecDeque<Prepared>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let budget = Arc::new(AtomicUsize::new(0));
         let view_seq = Mutex::new(0);
         let scan_seq = Arc::new(AtomicU64::new(1));
         let show_hidden = Arc::new(AtomicBool::new(false));
@@ -231,6 +236,7 @@ impl Engine {
             let jobs_rx = jobs_rx;
             let max_texture = max_texture.clone();
             let prepared = prepared.clone();
+            let budget = budget.clone();
             std::thread::Builder::new()
                 .name("decode-lane".to_owned())
                 .spawn(move || {
@@ -243,6 +249,7 @@ impl Engine {
                         active_meta,
                         max_texture,
                         prepared,
+                        budget.clone(),
                     );
                 })
                 .expect("spawn decode lane");
@@ -263,9 +270,10 @@ impl Engine {
             let events = events_tx.clone();
             let gen = gen.clone();
             let prepared = prepared.clone();
+            let budget = budget.clone();
             std::thread::Builder::new()
                 .name("prefetch-lane".to_owned())
-                .spawn(move || prefetch_lane(prefetch_rx, events, gen, prepared))
+                .spawn(move || prefetch_lane(prefetch_rx, events, gen, prepared, budget))
                 .expect("spawn prefetch lane");
         }
         {
@@ -286,6 +294,7 @@ impl Engine {
             max_texture,
             view_seq,
             scan_seq,
+            budget,
             show_hidden,
             pending_open,
             pending_page,
@@ -503,10 +512,24 @@ impl Engine {
         let events = self.events_sender();
         let gen_now = self.gen.clone();
         let events_for_failure = events.clone();
+        let budget = self.budget.clone();
         std::thread::Builder::new()
             .name("save-worker".to_owned())
             .spawn(move || {
                 if gen_now.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                let bytes = snapshot.size.area() * 4;
+                if budget.load(Ordering::SeqCst).saturating_add(bytes as usize)
+                    > render::DECODED_BUDGET
+                {
+                    events_for_failure.send(InternalEvent::SaveFailed {
+                        gen,
+                        error: ViewerError::ResourceLimit {
+                            limit: "512 MB decoded pixels",
+                            actual: bytes,
+                        },
+                    });
                     return;
                 }
                 match save_image(&snapshot, &state, &req) {
@@ -771,6 +794,7 @@ fn decode_lane(
     active_meta: Arc<Mutex<Option<SourceMeta>>>,
     max_texture: Arc<AtomicU64>,
     prepared: Arc<Mutex<VecDeque<Prepared>>>,
+    budget: Arc<AtomicUsize>,
 ) {
     let pool = match std::thread::available_parallelism() {
         Ok(n) => n.get().saturating_sub(2).max(1),
@@ -783,6 +807,10 @@ fn decode_lane(
 
     let mut active: Option<Active> = None;
     loop {
+        // Publish the current pixel usage for the other workers.
+        if let Some(image) = &active {
+            budget.store(held_pixels(image, &prepared), Ordering::SeqCst);
+        }
         if let Some((g, path)) = take_pending(&pending_open, gen.load(Ordering::SeqCst)) {
             active = open_image(
                 g,
@@ -1511,6 +1539,7 @@ fn prefetch_lane(
     events: EventSink,
     gen: Arc<AtomicU64>,
     prepared: Arc<Mutex<VecDeque<Prepared>>>,
+    budget: Arc<AtomicUsize>,
 ) {
     while let Ok(job) = jobs.recv() {
         if gen.load(Ordering::SeqCst) != job.gen {
@@ -1561,16 +1590,21 @@ fn prefetch_lane(
         });
         let file = std::fs::metadata(&job.path).ok();
         if let Some((mtime, size)) = file.and_then(|f| f.modified().ok().map(|t| (t, f.len()))) {
-            if let Ok(mut cache) = prepared.lock() {
-                cache.push_back(Prepared {
-                    path: job.path,
-                    mtime,
-                    size,
-                    view,
-                });
-                while cache.len() > 2 {
-                    cache.pop_front();
+            let bytes = view.pixels.len();
+            let used = budget.load(Ordering::SeqCst);
+            if used.saturating_add(bytes) <= render::DECODED_BUDGET {
+                if let Ok(mut cache) = prepared.lock() {
+                    cache.push_back(Prepared {
+                        path: job.path,
+                        mtime,
+                        size,
+                        view,
+                    });
+                    while cache.len() > 2 {
+                        cache.pop_front();
+                    }
                 }
+                budget.fetch_add(bytes, Ordering::SeqCst);
             }
         }
     }
