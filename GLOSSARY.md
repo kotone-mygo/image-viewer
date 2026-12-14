@@ -1,6 +1,6 @@
 # 影像檢視器
 
-一個 Linux 優先、個人使用的 Rust 影像檢視器；v1.1 只假設 sRGB、單視窗，規格見 `docs/spec/v1.md` 與 `docs/spec/v1.1.md`。
+一個 Linux 優先、個人使用的 Rust 影像檢視器；只假設 sRGB、單視窗，規格見 `docs/spec/v1.md`、`docs/spec/v1.1.md` 與 `docs/spec/v1.2.md`。
 
 ## Language
 
@@ -40,22 +40,30 @@ _Avoid_: video source, player
 
 ## 影像管線
 
-**Pyramid**:
-同一張圖的多層 **Level**，供不同縮放倍率取用。
-_Avoid_: mipmap chain, mip
+**View render**:
+目前視圖尺寸的像素成品；由 **Decoder** 依請求尺寸產生，換圖、換頁或視圖改變即失效。
+_Avoid_: level, mip, bitmap cache
 
-**Level**:
-**Pyramid** 的一層，解析度是前一層的一半。
-_Avoid_: mip level, zoom level
+**Prepared neighbour**:
+預取產生、可在換圖時直接採用的 **View render**；與來源檔的 mtime 與大小綁定。
+_Avoid_: preview cache, preload
+
+**Scaled decode**:
+**Decoder** 依請求尺寸直接產出較小點陣的能力；JPEG 的 reduced IDCT 與 PDF／SVG 的按需 render 都算。
+_Avoid_: downscale, thumbnail trick
+
+**Streaming decode**:
+逐列或逐 chunk 解碼並即時縮小，不持有整張全解析度點陣。
+_Avoid_: strip decode, chunked decode
 
 **Tile**:
-從 **Level** 切出來、可獨立上傳與丟棄的方形顯示單位。
+**View render** 超過 texture 或上傳上限時切出的 512² 顯示單位，可獨立上傳與丟棄。
 _Avoid_: chunk, block
 
 ## 執行
 
 **Decode lane**:
-唯一負責解碼與建立 **Pyramid** 的工作執行緒；一次只處理一張圖。
+唯一負責解碼與建立 **View render** 的工作執行緒；一次只處理一張圖。
 _Avoid_: decode pool, decoder thread
 
 **Thumbnail lane**:

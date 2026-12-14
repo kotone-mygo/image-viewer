@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use image_viewer::core::{DecodeQuality, Format, Orientation, RenderRequest, Size, ViewerError};
+use image_viewer::core::{
+    Cancel, DecodeQuality, Format, Orientation, RenderRequest, Size, ViewerError,
+};
 use image_viewer::decode;
 
 fn rgba_quad() -> Vec<u8> {
@@ -481,4 +483,43 @@ fn thumbnail_path_is_scaled_and_cached_as_webp() {
     let fast = decode::decode_thumbnail(&path, Format::Jpeg, 256);
     assert!(fast.is_err(), "a PNG is not a JPEG");
     let _ = DecodeQuality::Fast;
+}
+
+#[test]
+fn jpeg_frame_scaled_uses_a_reduced_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scaled.jpg");
+    let (w, h) = (200u32, 100u32);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+        }
+    }
+    image::save_buffer_with_format(
+        &path,
+        &rgb,
+        w,
+        h,
+        image::ExtendedColorType::Rgb8,
+        image::ImageFormat::Jpeg,
+    )
+    .unwrap();
+
+    let (mut source, _) = decode::open_source(&path).unwrap();
+    let generation = std::sync::atomic::AtomicU64::new(7);
+    let cancel = Cancel {
+        generation: &generation,
+        expected: 7,
+    };
+    let frame = source.frame_scaled(0, 50, &cancel).unwrap();
+    // Reduced IDCT picks 1/2 here; anything up to the full 200 px would defeat
+    // the view-first decode.
+    assert!(
+        frame.size().w <= 100 && frame.size().h <= 100,
+        "expected a scaled decode, got {}x{}",
+        frame.width,
+        frame.height
+    );
+    assert_eq!(frame.rgba8.len(), frame.size().area() as usize * 4);
 }

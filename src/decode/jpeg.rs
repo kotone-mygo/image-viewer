@@ -23,15 +23,17 @@ pub struct JpegSource {
 
 impl JpegSource {
     pub fn open(path: &Path, metadata: SourceMetadata) -> Result<JpegSource, ViewerError> {
-        let (pixels, size) = decode(path, None)?;
-        let frame = frame(
-            size.w,
-            size.h,
-            pixels,
-            metadata.orientation,
-            metadata.icc.as_deref().map(|v| v.to_vec()),
-            None,
-        );
+        // Header only: `read_info` gives the dimensions without running the
+        // IDCT. Pixels are decoded on the first `frame` at the requested size
+        // (ADR-0009); decoding here made every open a full-resolution decode.
+        let file = std::fs::File::open(path).map_err(|e| io_error(path, &e))?;
+        let mut decoder = Decoder::new(BufReader::new(file));
+        decoder.read_info().map_err(|e| map_error(path, e))?;
+        let info = decoder
+            .info()
+            .ok_or_else(|| corrupt("JPEG header missing"))?;
+        let size = Size::new(u32::from(info.width), u32::from(info.height));
+        super::check_size(size, Format::Jpeg)?;
         let meta = meta(
             Format::Jpeg,
             size,
@@ -47,7 +49,7 @@ impl JpegSource {
         Ok(JpegSource {
             path: path.to_path_buf(),
             meta,
-            frame: Some(frame),
+            frame: None,
             exif: metadata.exif,
         })
     }

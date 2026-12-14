@@ -19,7 +19,10 @@ pub fn read_metadata(path: &Path, format: Format) -> SourceMetadata {
     let mut meta = SourceMetadata::default();
 
     if matches!(format, Format::Jpeg | Format::Png | Format::WebP) {
-        if let Ok(bytes) = std::fs::read(path) {
+        // ICC and EXIF live in the container header; reading a 100 MP file
+        // twice just to find them was the second full read per open (ADR-0009).
+        const HEADER_LIMIT: u64 = 2 * 1024 * 1024;
+        if let Ok(bytes) = read_prefix(path, HEADER_LIMIT) {
             let bytes = img_parts::Bytes::from(bytes);
             let (icc, exif) = match format {
                 Format::Jpeg => img_parts::jpeg::Jpeg::from_bytes(bytes)
@@ -55,6 +58,14 @@ fn read_exif(path: &Path) -> Option<exif::Exif> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file);
     exif::Reader::new().read_from_container(&mut reader).ok()
+}
+
+fn read_prefix(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Normalized TIFF block for Save As: Orientation = 1, pixel dimensions

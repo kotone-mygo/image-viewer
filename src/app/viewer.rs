@@ -27,6 +27,7 @@ const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 16.0;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
 const CONFIG_DEBOUNCE: Duration = Duration::from_millis(500);
+const STATE_DEBOUNCE: Duration = Duration::from_secs(1);
 const STATUS_TTL: Duration = Duration::from_secs(5);
 const VIEW_RETRY: Duration = Duration::from_millis(150);
 const RENDER_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -47,19 +48,9 @@ enum Zoom {
 
 #[derive(Clone, PartialEq, Debug)]
 enum ViewSig {
-    Fit {
-        target: Size,
-        level: u32,
-    },
-    Tiles {
-        level: u32,
-        rect: Rect,
-        scale: u32,
-        frame: u32,
-    },
-    Render {
-        target: Size,
-    },
+    Decode { target: Size },
+    Tiles { rect: Rect, scale: u32, frame: u32 },
+    Render { target: Size },
 }
 
 #[derive(Clone)]
@@ -214,6 +205,9 @@ pub struct ViewerApp {
     state: State,
     applied_font: u32,
     config_dirty_at: Option<Instant>,
+    /// `state.toml` is written after a short idle instead of on every open
+    /// (spec v1.2 §3.8); navigation must not cause disk writes.
+    state_dirty_at: Option<Instant>,
 
     gen: Generation,
     meta: Option<SourceMeta>,
@@ -229,7 +223,8 @@ pub struct ViewerApp {
     tiles: HashMap<TileKey, (egui::TextureHandle, usize)>,
     tile_order: VecDeque<TileKey>,
     tile_bytes: usize,
-    tile_level: Option<u32>,
+    /// The canvas is currently drawing 512² tiles rather than one texture.
+    tiling: bool,
     /// Target size of a tiled scalable render (SVG / PDF above the adapter
     /// texture limit, spec §3.4).
     scalable_tiles: Option<Size>,
@@ -323,6 +318,7 @@ impl ViewerApp {
             state,
             applied_font: 14,
             config_dirty_at: None,
+            state_dirty_at: None,
             gen: 0,
             meta: None,
             source: None,
@@ -337,7 +333,7 @@ impl ViewerApp {
             tiles: HashMap::new(),
             tile_order: VecDeque::new(),
             tile_bytes: 0,
-            tile_level: None,
+            tiling: false,
             scalable_tiles: None,
             max_texture,
             pending_fit: None,
@@ -603,7 +599,7 @@ impl ViewerApp {
                     self.tiles.clear();
                     self.tile_bytes = 0;
                     self.tile_order.clear();
-                    self.tile_level = None;
+                    self.tiling = false;
                     self.scalable_tiles = None;
                     self.history.clear();
                     self.snapshot.clear();
@@ -638,7 +634,7 @@ impl ViewerApp {
                     let (w, h) = (tile_size.w, tile_size.h);
                     if let Some(tex) = upload(
                         ctx,
-                        &format!("tile-{}-{}-{}", key.level, key.x, key.y),
+                        &format!("tile-{}-{}", key.x, key.y),
                         &pixels,
                         Size::new(w, h),
                         self.zoom_value_now() < 1.0,
@@ -692,7 +688,7 @@ impl ViewerApp {
                             }
                         }
                     }
-                    if self.tile_level.is_some() {
+                    if self.tiling {
                         self.tiles.clear();
                         self.tile_bytes = 0;
                         self.tile_order.clear();
@@ -809,7 +805,7 @@ impl ViewerApp {
         self.tiles.clear();
         self.tile_bytes = 0;
         self.tile_order.clear();
-        self.tile_level = None;
+        self.tiling = false;
         self.scalable_tiles = None;
         self.history.clear();
         self.snapshot.clear();
@@ -849,7 +845,7 @@ impl ViewerApp {
             }
             self.dir = path.parent().map(|p| p.to_path_buf());
             self.selected = Some(path.clone());
-            self.save_state();
+            self.mark_state_dirty();
         }
         if let Some(meta) = &self.meta {
             tracing::debug!("opened {:#?} {}x{}", meta.format, meta.size.w, meta.size.h);
@@ -960,9 +956,9 @@ impl ViewerApp {
 
     fn pending_fit_target(&self) -> Option<Size> {
         match self.pending_fit {
-            Some(ViewSig::Fit { target, .. }) => Some(target),
+            Some(ViewSig::Decode { target }) => Some(target),
             _ => self.display_tex_sig.as_ref().and_then(|sig| match sig {
-                ViewSig::Fit { target, .. } => Some(*target),
+                ViewSig::Decode { target } => Some(*target),
                 _ => None,
             }),
         }
@@ -1023,8 +1019,13 @@ impl ViewerApp {
         self.failed_entries.remove(&path);
         self.prefetch_requested.clear();
         if let Some(dir) = dir {
+            // A rescan per navigation reads the whole directory (and every
+            // file's header) on each keypress (spec v1.2 §5.3).
+            let changed = self.dir.as_deref() != Some(dir.as_path());
             self.dir = Some(dir.clone());
-            self.engine.open_dir(dir.clone());
+            if changed {
+                self.engine.open_dir(dir.clone());
+            }
             self.state.last_dir = Some(dir);
         }
     }
@@ -1041,7 +1042,7 @@ impl ViewerApp {
         self.previews.clear();
         self.prefetch_requested.clear();
         self.engine.open_dir(path);
-        self.save_state();
+        self.mark_state_dirty();
     }
 
     fn rescan(&mut self) {
@@ -1159,6 +1160,10 @@ impl ViewerApp {
         }
     }
 
+    fn mark_state_dirty(&mut self) {
+        self.state_dirty_at = Some(Instant::now());
+    }
+
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
@@ -1246,6 +1251,14 @@ impl ViewerApp {
     }
 
     fn sync_view(&mut self, ctx: &egui::Context, rect: ERect, now: Instant) {
+        // Consume the resize debounce even for empty or scalable views, so
+        // `request_repaint` stops re-arming it (spec v1.2 §3.8).
+        if let Some(at) = self.resize_at {
+            if now.duration_since(at) < RESIZE_DEBOUNCE {
+                return;
+            }
+            self.resize_at = None;
+        }
         let Some(display) = self.display_size() else {
             return;
         };
@@ -1263,11 +1276,6 @@ impl ViewerApp {
             self.sync_scalable_view(now, display, zoom);
             return;
         }
-        if let Some(at) = self.resize_at {
-            if now.duration_since(at) < RESIZE_DEBOUNCE {
-                return;
-            }
-        }
         let target = Size::new(
             ((display.w as f32 * zoom).round() as u32).max(1),
             ((display.h as f32 * zoom).round() as u32).max(1),
@@ -1276,19 +1284,23 @@ impl ViewerApp {
             && target.h as usize <= self.max_texture
             && target.area() as usize * 4 <= render::UPLOAD_BUDGET;
         if self.zoom == Zoom::Fit && fits_texture {
-            self.tile_level = None;
-            let level = render::select_level(display, target, render::max_level(display));
-            let sig = ViewSig::Fit { target, level };
+            self.tiling = false;
+            let sig = ViewSig::Decode { target };
             let want = self.display_tex_sig.as_ref() != Some(&sig);
             let retry = self
                 .last_request_at
                 .map(|at| now.duration_since(at) > VIEW_RETRY)
                 .unwrap_or(true);
             if want && (self.last_sig.as_ref() != Some(&sig) || retry) {
-                self.engine
-                    .request_view(self.gen, ViewRequest::Fit { level, target });
+                self.engine.request_view(
+                    self.gen,
+                    ViewRequest::Decode {
+                        target,
+                        quality: crate::core::DecodeQuality::Full,
+                    },
+                );
                 self.last_sig = Some(sig);
-                self.pending_fit = Some(ViewSig::Fit { target, level });
+                self.pending_fit = Some(ViewSig::Decode { target });
                 self.last_request_at = Some(now);
                 self.loading_since.get_or_insert(now);
             }
@@ -1297,20 +1309,14 @@ impl ViewerApp {
         // Tile path.
         let image_rect = Self::image_screen_rect(display, zoom, rect, ppp, self.pan);
         let visible = self.visible_display_rect(display, image_rect, rect);
-        // A level texel must never exceed one screen pixel: at Actual Size the
-        // target is the full displayed image size, not the viewport (spec §3.4).
-        let target_px = Size::new(
-            (display.w as f32 * zoom).round().max(1.0) as u32,
-            (display.h as f32 * zoom).round().max(1.0) as u32,
-        );
-        let level = render::select_level(display, target_px, render::max_level(display));
+        // Tiles are cut from the full-resolution canvas at display scale
+        // (spec v1.2 §3.4).
         let sig = ViewSig::Tiles {
-            level,
             rect: visible,
             scale: zoom.to_bits(),
             frame: self.anim_index,
         };
-        let keys = render::visible_tile_keys(display, level, visible);
+        let keys = render::visible_tile_keys(display, visible);
         let missing = keys.iter().any(|key| !self.tiles.contains_key(key));
         let retry = self
             .last_request_at
@@ -1320,7 +1326,6 @@ impl ViewerApp {
             self.engine.request_view(
                 self.gen,
                 ViewRequest::Tiles {
-                    level,
                     rect: visible,
                     scale: zoom,
                 },
@@ -1328,7 +1333,7 @@ impl ViewerApp {
             self.last_sig = Some(sig);
             self.last_request_at = Some(now);
             self.loading_since.get_or_insert(now);
-            self.tile_level = Some(level);
+            self.tiling = true;
         }
     }
 
@@ -1935,6 +1940,12 @@ impl ViewerApp {
                 if let Err(error) = settings::save_config(&self.paths.config_path(), &self.config) {
                     tracing::warn!("config save failed: {error}");
                 }
+            }
+        }
+        if let Some(at) = self.state_dirty_at {
+            if now.duration_since(at) >= STATE_DEBOUNCE {
+                self.state_dirty_at = None;
+                self.save_state();
             }
         }
         if let Some(status) = &self.status {
@@ -2668,7 +2679,15 @@ impl ViewerApp {
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, CornerRadius::ZERO, theme::BG);
                 if !display.is_empty() {
-                    paint_checker(&painter, rect, image_rect);
+                    // Opaque formats would hide the checkerboard, so only
+                    // paint it where it can show through (spec v1.2 §3.8).
+                    if self
+                        .meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.format.has_alpha())
+                    {
+                        paint_checker(&painter, rect, image_rect);
+                    }
                     self.paint_image(&painter, image_rect, display, zoom, rect);
                 }
                 if self.crop.is_some() {
@@ -2687,7 +2706,7 @@ impl ViewerApp {
         painter: &egui::Painter,
         image_rect: ERect,
         display: Size,
-        zoom: f32,
+        _zoom: f32,
         canvas: ERect,
     ) {
         let scalable = self
@@ -2702,7 +2721,7 @@ impl ViewerApp {
             && (self.zoom != Zoom::Fit
                 || image_rect.width() as usize > self.max_texture
                 || image_rect.height() as usize > self.max_texture
-                || self.tile_level.is_some());
+                || self.tiling);
         if use_tiles {
             // Keep the last complete texture underneath while tiles arrive, so
             // a zoom or page change never flashes the checkerboard (§3.4).
@@ -2714,15 +2733,8 @@ impl ViewerApp {
                     Color32::WHITE,
                 );
             }
-            let level = self.tile_level.unwrap_or_else(|| {
-                let target = Size::new(
-                    ((display.w as f32 * zoom).round() as u32).max(1),
-                    ((display.h as f32 * zoom).round() as u32).max(1),
-                );
-                render::select_level(display, target, render::max_level(display))
-            });
             let visible = self.visible_display_rect(display, image_rect, canvas);
-            let keys = render::visible_tile_keys(display, level, visible);
+            let keys = render::visible_tile_keys(display, visible);
             let keep: HashSet<TileKey> = keys.iter().copied().collect();
             for key in &keys {
                 if let Some((tex, _)) = self.tiles.get(key) {
@@ -2792,7 +2804,7 @@ impl ViewerApp {
             ((visible.h as f32 * sy).ceil() as u32).max(1),
         )
         .clamped_to(target);
-        let keys = render::visible_tile_keys(target, 0, rect);
+        let keys = render::visible_tile_keys(target, rect);
         let keep: HashSet<TileKey> = keys.iter().copied().collect();
         for key in &keys {
             if let Some((tex, _)) = self.tiles.get(key) {
@@ -3575,8 +3587,7 @@ impl ViewerApp {
         if *size != target {
             return None;
         }
-        let level = render::select_level(display, target, render::max_level(display));
-        Some((tex.clone(), *size, ViewSig::Fit { target, level }))
+        Some((tex.clone(), *size, ViewSig::Decode { target }))
     }
 
     fn maybe_prefetch(&mut self, ctx: &egui::Context, now: Instant) {
@@ -3647,6 +3658,15 @@ impl ViewerApp {
         }
         if self.config_dirty_at.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(at) = self.state_dirty_at {
+            let due = at + STATE_DEBOUNCE;
+            let now = Instant::now();
+            if now >= due {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
         }
         if self.dialog.is_some() || self.saving {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -3724,7 +3744,9 @@ impl eframe::App for ViewerApp {
             }
         }
 
-        // Canvas resize debounce.
+        // Canvas resize debounce. The flag is consumed by `sync_view`; clear
+        // it here when there is no image, otherwise `request_repaint` would
+        // schedule a frame forever (spec v1.2 §3.8).
         let canvas = ui.max_rect();
         let size = Size::new(
             (canvas.width() * ctx.pixels_per_point()).round().max(1.0) as u32,
@@ -3733,6 +3755,9 @@ impl eframe::App for ViewerApp {
         if self.last_canvas != Some(size) {
             self.last_canvas = Some(size);
             self.resize_at = Some(now);
+        }
+        if self.meta.is_none() {
+            self.resize_at = None;
         }
 
         if self.pending_close && !self.busy() && !self.saving && self.modal.is_none() {
@@ -4287,18 +4312,11 @@ mod tests {
     #[test]
     fn tile_full_rect_covers_display() {
         let display = Size::new(1000, 700);
-        let rect = render::tile_full_rect(
-            display,
-            TileKey {
-                level: 1,
-                x: 0,
-                y: 0,
-            },
-        );
-        let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
-        assert_eq!((x0, y0), (0, 0));
-        assert_eq!(x1, 1000);
-        assert_eq!(y1, 700);
+        let first = render::tile_full_rect(display, TileKey { x: 0, y: 0 });
+        assert_eq!((first.x, first.y, first.w, first.h), (0, 0, 512, 512));
+        let last = render::tile_full_rect(display, TileKey { x: 1, y: 1 });
+        assert_eq!(last.right(), 1000);
+        assert_eq!(last.bottom(), 700);
     }
 
     #[test]

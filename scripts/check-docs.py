@@ -17,7 +17,7 @@ import sys
 import urllib.parse
 
 CANONICAL_REPO = ("kotone-mygo", "image-viewer")
-SPECS = ("docs/spec/v1.md", "docs/spec/v1.1.md")
+SPECS = ("docs/spec/v1.md", "docs/spec/v1.1.md", "docs/spec/v1.2.md")
 VENDORED = ".agents/"
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")

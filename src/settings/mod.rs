@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -418,6 +419,33 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Atomic write for cache artifacts (thumbnails). Unlike [`write_atomic`] it
+/// does not fsync and gives every temp file a unique name, so two workers
+/// writing the same key cannot steal each other's temp file (spec v1.2 §3.5).
+pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_owned()),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 // ---------------------------------------------------------------- logging
 
 pub struct LogHandle;
@@ -537,6 +565,36 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_atomic_write_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache/thumb.webp");
+        write_atomic_unique(&path, b"one").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+        write_atomic_unique(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        let leftovers = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn concurrent_writes_to_the_same_key_both_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.webp");
+        let one = path.clone();
+        let two = path.clone();
+        let first = std::thread::spawn(move || write_atomic_unique(&one, b"one"));
+        let second = std::thread::spawn(move || write_atomic_unique(&two, b"two"));
+        assert!(first.join().unwrap().is_ok());
+        assert!(second.join().unwrap().is_ok());
+        let body = fs::read(&path).unwrap();
+        assert!(body == b"one" || body == b"two");
+    }
 
     #[test]
     fn windows_test_build_keeps_state_under_one_root() {

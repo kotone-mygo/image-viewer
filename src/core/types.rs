@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -48,6 +49,22 @@ impl Format {
         Format::Video,
         Format::Unknown,
     ];
+
+    /// Whether the format can carry per-pixel transparency. The canvas only
+    /// paints the checkerboard for these (spec v1.2 §3.8).
+    pub fn has_alpha(self) -> bool {
+        matches!(
+            self,
+            Format::Png
+                | Format::WebP
+                | Format::Gif
+                | Format::Ico
+                | Format::Jxl
+                | Format::Avif
+                | Format::Psd
+                | Format::Svg
+        )
+    }
 
     /// Extensions that make an entry a candidate image. The list includes the
     /// v1.1/v2 formats so the registry can answer `Unavailable` instead of
@@ -334,9 +351,22 @@ impl Rect {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub struct TileKey {
-    pub level: u32,
     pub x: u32,
     pub y: u32,
+}
+
+/// Cooperative cancellation for a decode in flight (spec v1.2 §3.2). Checks the
+/// same `Generation` the workers already compare, so there is no async runtime
+/// and no per-decode channel (ADR-0002).
+pub struct Cancel<'a> {
+    pub generation: &'a AtomicU64,
+    pub expected: Generation,
+}
+
+impl Cancel<'_> {
+    pub fn cancelled(&self) -> bool {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst) != self.expected
+    }
 }
 
 /// The fields *are* the cache key inputs (spec §3.5).
@@ -421,6 +451,26 @@ pub trait ImageSource: Send {
     }
 
     fn frame(&mut self, index: u32, req: &RenderRequest) -> Result<Frame, ViewerError>;
+
+    /// Decode for a view whose long edge is at least `target`. The default
+    /// hands `max_dimension` to `frame`, so formats with a scaled decode
+    /// (JPEG reduced IDCT) get it for free; stream-capable formats override
+    /// this to avoid holding a full-resolution buffer (spec v1.2 §3.2).
+    fn frame_scaled(
+        &mut self,
+        index: u32,
+        target: u32,
+        cancel: &Cancel<'_>,
+    ) -> Result<Frame, ViewerError> {
+        let _ = cancel;
+        self.frame(
+            index,
+            &RenderRequest {
+                max_dimension: Some(target.max(1)),
+                quality: DecodeQuality::Full,
+            },
+        )
+    }
 
     /// Raw EXIF TIFF block, when the decoder has one. Used by Save As
     /// (spec §6.5.3); it is an additive helper, not part of the required trait.
@@ -528,12 +578,13 @@ impl ViewerError {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ViewRequest {
-    Fit {
-        level: u32,
+    /// v1.2: the still pipeline decodes for this view size instead of
+    /// downscaling a full-resolution Pyramid (ADR-0009).
+    Decode {
         target: Size,
+        quality: DecodeQuality,
     },
     Tiles {
-        level: u32,
         rect: Rect,
         scale: f32,
     },

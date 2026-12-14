@@ -11,11 +11,12 @@ use std::time::SystemTime;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 
 use crate::core::{
-    display_size, display_transform, DirEntry, Edit, Event, Format, Generation, ImageSource,
-    Orientation, SaveRequest, Size, SourceMeta, ThumbKey, TileKey, ViewRequest, ViewerError,
+    display_size, display_transform, Cancel, DecodeQuality, DirEntry, Edit, Event, Format,
+    Generation, ImageSource, Orientation, RenderRequest, SaveRequest, Size, SourceMeta, ThumbKey,
+    TileKey, ViewRequest, ViewerError,
 };
 use crate::decode;
-use crate::render::{self, Level, Pyramid};
+use crate::render::{self, Canvas};
 use crate::settings::{self, Paths};
 
 const JOB_CHANNEL: usize = 2;
@@ -25,7 +26,7 @@ const DRAIN_EVENTS: usize = 64;
 const DRAIN_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EditState {
     pub source_size: Size,
     pub orientation: Orientation,
@@ -36,7 +37,6 @@ pub struct EditState {
 struct SaveSnapshot {
     gen: Generation,
     path: PathBuf,
-    pixels: Arc<Vec<u8>>,
     size: Size,
     orientation: Orientation,
     exif: Option<Arc<[u8]>>,
@@ -82,7 +82,6 @@ enum InternalEvent {
         gen: Generation,
         path: PathBuf,
         meta: SourceMeta,
-        pixels: Arc<Vec<u8>>,
         exif: Option<Arc<[u8]>>,
         icc: Option<Arc<[u8]>>,
     },
@@ -213,6 +212,7 @@ impl Engine {
         let (prefetch_tx, prefetch_rx) = bounded::<PrefetchJob>(2);
         let gen = Arc::new(AtomicU64::new(0));
         let max_texture = Arc::new(AtomicU64::new(8192));
+        let prepared: Arc<Mutex<VecDeque<Prepared>>> = Arc::new(Mutex::new(VecDeque::new()));
         let view_seq = Mutex::new(0);
         let scan_seq = Arc::new(AtomicU64::new(1));
         let show_hidden = Arc::new(AtomicBool::new(false));
@@ -230,6 +230,7 @@ impl Engine {
             let active_meta = active_meta.clone();
             let jobs_rx = jobs_rx;
             let max_texture = max_texture.clone();
+            let prepared = prepared.clone();
             std::thread::Builder::new()
                 .name("decode-lane".to_owned())
                 .spawn(move || {
@@ -241,6 +242,7 @@ impl Engine {
                         pending_page,
                         active_meta,
                         max_texture,
+                        prepared,
                     );
                 })
                 .expect("spawn decode lane");
@@ -260,9 +262,10 @@ impl Engine {
         {
             let events = events_tx.clone();
             let gen = gen.clone();
+            let prepared = prepared.clone();
             std::thread::Builder::new()
                 .name("prefetch-lane".to_owned())
-                .spawn(move || prefetch_lane(prefetch_rx, events, gen))
+                .spawn(move || prefetch_lane(prefetch_rx, events, gen, prepared))
                 .expect("spawn prefetch lane");
         }
         {
@@ -540,7 +543,6 @@ impl Engine {
                     gen,
                     path,
                     meta,
-                    pixels,
                     exif,
                     icc,
                 } => {
@@ -558,13 +560,11 @@ impl Engine {
                     *self.save_snapshot.lock().unwrap() = Some(SaveSnapshot {
                         gen,
                         path,
-                        pixels: pixels.clone(),
                         size: meta.size,
                         orientation: meta.orientation,
                         exif,
                         icc,
                     });
-                    bytes += pixels.len();
                     out.push(Event::Opened { gen, meta });
                 }
                 InternalEvent::Failed { gen, error } => {
@@ -723,16 +723,34 @@ struct Active {
     source: Box<dyn ImageSource>,
     meta: SourceMeta,
     page: u32,
-    /// `None` until the current page's pixels are decoded; scalable sources
-    /// never build one (spec §3.4).
-    pyramid: Option<Pyramid>,
-    /// Current + previous scalable render, keyed by the requested target
-    /// (spec §3.7). Page changes clear it.
+    /// Decoded view renders, newest last; at most two (spec v1.2 §3.4).
+    views: VecDeque<ViewRender>,
+    /// Full-resolution canvas for Actual Size / tiles; decoded on demand.
+    detail: Option<Canvas>,
+    /// Edits the cached views were rendered with; a mismatch invalidates them.
+    last_edits: EditState,
     renders: VecDeque<ScalableRender>,
     max_texture: u64,
     current_frame: u32,
     last_target: Size,
     last_view: Option<ViewRequest>,
+}
+
+/// One display-ready render: pixels already at `target` and already upright.
+#[derive(Clone)]
+struct ViewRender {
+    target: Size,
+    pixels: Arc<Vec<u8>>,
+}
+
+/// A neighbour's fit render, adopted on open when the file has not changed
+/// (spec v1.2 §3.3).
+#[derive(Clone)]
+struct Prepared {
+    path: PathBuf,
+    mtime: SystemTime,
+    size: u64,
+    view: ViewRender,
 }
 
 /// One cached scalable render: the requested target, the actual decoded size
@@ -743,6 +761,7 @@ struct ScalableRender {
     pixels: Arc<Vec<u8>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_lane(
     jobs: Receiver<Job>,
     events: EventSink,
@@ -751,6 +770,7 @@ fn decode_lane(
     pending_page: Arc<Mutex<Option<(Generation, u32)>>>,
     active_meta: Arc<Mutex<Option<SourceMeta>>>,
     max_texture: Arc<AtomicU64>,
+    prepared: Arc<Mutex<VecDeque<Prepared>>>,
 ) {
     let pool = match std::thread::available_parallelism() {
         Ok(n) => n.get().saturating_sub(2).max(1),
@@ -771,6 +791,7 @@ fn decode_lane(
                 &gen,
                 &active_meta,
                 max_texture.load(Ordering::SeqCst),
+                &prepared,
             );
         }
         if let Some((g, page)) = take_pending_page(&pending_page, gen.load(Ordering::SeqCst)) {
@@ -789,6 +810,7 @@ fn decode_lane(
                 &gen,
                 &active_meta,
                 max_texture.load(Ordering::SeqCst),
+                &prepared,
             );
             if job.gen != g {
                 continue;
@@ -815,6 +837,7 @@ fn decode_lane(
                         &gen,
                         &active_meta,
                         max_texture.load(Ordering::SeqCst),
+                        &prepared,
                     );
                 }
             }
@@ -869,33 +892,24 @@ fn open_image(
     gen: &AtomicU64,
     active_meta: &Mutex<Option<SourceMeta>>,
     max_texture: u64,
+    prepared: &Arc<Mutex<VecDeque<Prepared>>>,
 ) -> Option<Active> {
     if gen.load(Ordering::SeqCst) != gen_at_open {
         return None;
     }
+    // v1.2: opening resolves metadata only; pixels come from the first
+    // `ViewRequest::Decode` at the size the window actually needs (ADR-0009).
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let (mut source, metadata) = decode::open_source(&path)?;
         let mut meta = source.meta().clone();
-        let frame = if meta.capabilities.scalable_render {
-            // Scalable sources render on demand; only page metadata is needed
-            // before the first `ViewRequest::Render` (spec §3.4).
+        if meta.capabilities.scalable_render {
             if let Ok(page_meta) = source.page_meta(0) {
                 meta = page_meta;
             }
-            None
-        } else {
-            let frame = source.frame(
-                0,
-                &crate::core::RenderRequest {
-                    max_dimension: None,
-                    quality: crate::core::DecodeQuality::Full,
-                },
-            )?;
-            Some(frame)
-        };
-        Ok::<_, ViewerError>((source, metadata, meta, frame))
+        }
+        Ok::<_, ViewerError>((source, metadata, meta))
     }));
-    let (source, _metadata, mut meta, frame) = match result {
+    let (source, _metadata, mut meta) = match result {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => {
             tracing::warn!(path = %path.display(), "open failed: {}", error.log_line());
@@ -923,33 +937,10 @@ fn open_image(
         return None;
     }
     let warning = source.warning();
-    let (pixels, pyramid, exif, icc) = match frame {
-        Some(frame) => {
-            let size = frame.size();
-            meta.size = size;
-            meta.orientation = frame.orientation;
-            let pixels = Arc::new(frame.rgba8);
-            let level0 = Arc::new(Level::new(0, size, pixels.clone()));
-            let icc = frame.icc_profile.clone().or_else(|| {
-                meta.icc_profile
-                    .clone()
-                    .map(|v| Arc::from(v.into_boxed_slice()))
-            });
-            (
-                pixels,
-                Some(Pyramid::new(level0, render::DECODED_BUDGET)),
-                source.raw_exif(),
-                icc,
-            )
-        }
-        None => {
-            let icc = meta
-                .icc_profile
-                .clone()
-                .map(|v| Arc::from(v.into_boxed_slice()));
-            (Arc::new(Vec::new()), None, None, icc)
-        }
-    };
+    let icc = meta
+        .icc_profile
+        .clone()
+        .map(|v| Arc::from(v.into_boxed_slice()));
     meta.page = 0;
     *active_meta.lock().unwrap() = Some(meta.clone());
     tracing::info!(
@@ -964,8 +955,7 @@ fn open_image(
         gen: gen_at_open,
         path: path.clone(),
         meta: meta.clone(),
-        pixels: pixels.clone(),
-        exif,
+        exif: source.raw_exif(),
         icc,
     });
     if let Some(code) = warning {
@@ -974,13 +964,34 @@ fn open_image(
             code,
         });
     }
+    // Adopt a neighbour's prepared render when it still matches the file.
+    let mut views = VecDeque::new();
+    if let Ok(file) = std::fs::metadata(&path) {
+        if let Ok(mtime) = file.modified() {
+            if let Ok(mut cache) = prepared.lock() {
+                if let Some(pos) = cache.iter().position(|item| {
+                    item.path == path && item.mtime == mtime && item.size == file.len()
+                }) {
+                    if let Some(item) = cache.remove(pos) {
+                        views.push_back(item.view);
+                    }
+                }
+            }
+        }
+    }
     let target = cap_size(meta.size, 4096);
     Some(Active {
         gen: gen_at_open,
         source,
-        meta,
+        meta: meta.clone(),
         page: 0,
-        pyramid,
+        views,
+        detail: None,
+        last_edits: EditState {
+            source_size: meta.size,
+            orientation: meta.orientation,
+            edits: Vec::new(),
+        },
         renders: VecDeque::new(),
         max_texture,
         current_frame: 0,
@@ -1047,7 +1058,9 @@ fn change_page(
     }
     image.page = page;
     image.meta = meta.clone();
-    image.pyramid = None;
+    image.views.clear();
+    image.detail = None;
+    image.last_view = None;
     image.renders.clear();
     image.current_frame = 0;
     image.last_view = None;
@@ -1065,14 +1078,21 @@ fn change_page(
 }
 
 /// Decode the current page's pixels and build level 0 on first use.
-fn ensure_pyramid(image: &mut Active, gen: &AtomicU64) -> Result<(), ViewerError> {
-    if image.pyramid.is_some() {
+fn ensure_detail(image: &mut Active, gen: &AtomicU64) -> Result<(), ViewerError> {
+    if image.detail.is_some() {
         return Ok(());
     }
+    let bytes = image.meta.size.area() * 4;
+    if bytes > render::DECODED_BUDGET as u64 {
+        return Err(ViewerError::ResourceLimit {
+            limit: "512 MB decoded pixels",
+            actual: bytes,
+        });
+    }
     let page = image.page;
-    let request = crate::core::RenderRequest {
+    let request = RenderRequest {
         max_dimension: None,
-        quality: crate::core::DecodeQuality::Full,
+        quality: DecodeQuality::Full,
     };
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| image.source.frame(page, &request)));
     if gen.load(Ordering::SeqCst) != image.gen {
@@ -1089,8 +1109,7 @@ fn ensure_pyramid(image: &mut Active, gen: &AtomicU64) -> Result<(), ViewerError
             image.meta.size.w, image.meta.size.h, frame.width, frame.height
         )));
     }
-    let level0 = Arc::new(Level::new(0, frame.size(), Arc::new(frame.rgba8)));
-    image.pyramid = Some(Pyramid::new(level0, render::DECODED_BUDGET));
+    image.detail = Some(Canvas::new(frame.size(), Arc::new(frame.rgba8)));
     image.current_frame = 0;
     Ok(())
 }
@@ -1109,26 +1128,55 @@ fn render_view(
     }
     let display = display_size(image.meta.size, image.meta.orientation, &edits.edits);
     let transform = display_transform(image.meta.size, image.meta.orientation, &edits.edits);
+    if image.last_edits != *edits {
+        image.views.clear();
+        image.last_edits = edits.clone();
+    }
     match view {
-        ViewRequest::Fit { level, target } => {
+        ViewRequest::Decode { target, .. } => {
             image.last_target = target;
             image.last_view = Some(view);
-            if let Err(error) = ensure_pyramid(image, gen) {
-                events.send(InternalEvent::Failed {
+            if let Some(hit) = image
+                .views
+                .iter()
+                .find(|item| item.target == target)
+                .cloned()
+            {
+                events.send(InternalEvent::DisplayReady {
                     gen: image.gen,
-                    error,
+                    seq,
+                    pixels: hit.pixels,
+                    size: hit.target,
                 });
                 return;
             }
-            let Some(pyramid) = image.pyramid.as_mut() else {
+            if display.is_empty() || target.is_empty() {
                 return;
+            }
+            // Never ask a raster decoder for more than the image's display
+            // size; the GPU handles the ≤16× upscale (spec v1.2 §3.4).
+            let long = target.w.max(target.h).min(display.w.max(display.h)).max(1);
+            let page = image.page;
+            let cancel = Cancel {
+                generation: gen,
+                expected: image.gen,
             };
-            let level_arc = match pyramid.get_or_build(level) {
-                Ok(level) => level,
-                Err(error) => {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                image.source.frame_scaled(page, long, &cancel)
+            }));
+            let frame = match result {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(error)) => {
                     events.send(InternalEvent::Failed {
                         gen: image.gen,
                         error,
+                    });
+                    return;
+                }
+                Err(_) => {
+                    events.send(InternalEvent::Failed {
+                        gen: image.gen,
+                        error: ViewerError::internal("decoder panicked"),
                     });
                     return;
                 }
@@ -1136,18 +1184,35 @@ fn render_view(
             if gen.load(Ordering::SeqCst) != image.gen {
                 return;
             }
+            let canvas = Canvas::new(frame.size(), Arc::new(frame.rgba8));
             let result = match pool {
                 Some(pool) => {
-                    pool.install(|| render::fit_pixels(&level_arc, display, transform, target))
+                    pool.install(|| render::fit_pixels(&canvas, display, transform, target))
                 }
-                None => render::fit_pixels(&level_arc, display, transform, target),
+                None => render::fit_pixels(&canvas, display, transform, target),
             };
             match result {
                 Ok(pixels) if gen.load(Ordering::SeqCst) == image.gen => {
+                    let pixels = Arc::new(pixels);
+                    image.views.push_back(ViewRender {
+                        target,
+                        pixels: pixels.clone(),
+                    });
+                    while image.views.len() > 2
+                        || (image.views.len() > 1
+                            && image
+                                .views
+                                .iter()
+                                .map(|item| item.pixels.len())
+                                .sum::<usize>()
+                                > render::DECODED_BUDGET)
+                    {
+                        image.views.pop_front();
+                    }
                     events.send(InternalEvent::DisplayReady {
                         gen: image.gen,
                         seq,
-                        pixels: Arc::new(pixels),
+                        pixels,
                         size: target,
                     });
                 }
@@ -1160,36 +1225,28 @@ fn render_view(
                 }
             }
         }
-        ViewRequest::Tiles { level, rect, scale } => {
+        ViewRequest::Tiles { rect, scale } => {
             image.last_view = Some(view);
-            if let Err(error) = ensure_pyramid(image, gen) {
-                events.send(InternalEvent::Failed {
-                    gen: image.gen,
-                    error,
-                });
-                return;
-            }
-            let Some(pyramid) = image.pyramid.as_mut() else {
-                return;
-            };
-            let level_arc = match pyramid.get_or_build(level) {
-                Ok(level) => level,
-                Err(error) => {
+            if let Err(error) = ensure_detail(image, gen) {
+                if gen.load(Ordering::SeqCst) == image.gen {
                     events.send(InternalEvent::Failed {
                         gen: image.gen,
                         error,
                     });
-                    return;
                 }
+                return;
+            }
+            let Some(canvas) = image.detail.clone() else {
+                return;
             };
-            let keys = render::visible_tile_keys(display, level, rect);
+            let keys = render::visible_tile_keys(display, rect);
             let nearest = scale >= 1.0;
             for key in keys {
                 if gen.load(Ordering::SeqCst) != image.gen {
                     return;
                 }
                 let (pixels, _size) =
-                    render::tile_pixels(&level_arc, display, transform, key, nearest);
+                    render::tile_pixels(&canvas, display, transform, key, nearest);
                 events.send(InternalEvent::TileReady {
                     gen: image.gen,
                     seq,
@@ -1216,9 +1273,9 @@ fn render_view(
                 );
                 return;
             }
-            let request = crate::core::RenderRequest {
+            let request = RenderRequest {
                 max_dimension: Some(target.w.max(target.h)),
-                quality: crate::core::DecodeQuality::Full,
+                quality: DecodeQuality::Full,
             };
             let page = image.page;
             let result =
@@ -1295,7 +1352,7 @@ fn send_scalable_frame(
             if gen.load(Ordering::SeqCst) != image.gen {
                 return;
             }
-            let key = TileKey { level: 0, x, y };
+            let key = TileKey { x, y };
             let rect = render::tile_full_rect(size, key);
             let mut tile = Vec::with_capacity(rect.area() as usize * 4);
             for row in rect.y..rect.bottom() {
@@ -1324,15 +1381,11 @@ fn render_frame(
     if gen.load(Ordering::SeqCst) != image.gen {
         return;
     }
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        image.source.frame(
-            index,
-            &crate::core::RenderRequest {
-                max_dimension: None,
-                quality: crate::core::DecodeQuality::Full,
-            },
-        )
-    }));
+    let request = RenderRequest {
+        max_dimension: None,
+        quality: DecodeQuality::Full,
+    };
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| image.source.frame(index, &request)));
     let frame = match result {
         Ok(Ok(frame)) => frame,
         Ok(Err(error)) => {
@@ -1358,9 +1411,7 @@ fn render_frame(
         return;
     }
     image.current_frame = index;
-    // Replace level 0 so the tile path follows the animation (spec §5.5).
-    let level0 = Arc::new(Level::new(0, frame.size(), Arc::new(frame.rgba8)));
-    image.pyramid = Some(Pyramid::new(level0, render::DECODED_BUDGET));
+    image.views.clear();
     let display = display_size(image.meta.size, image.meta.orientation, &edits.edits);
     let transform = display_transform(image.meta.size, image.meta.orientation, &edits.edits);
     let capped = cap_size(display, 4096);
@@ -1368,22 +1419,10 @@ fn render_frame(
         image.last_target.w.min(capped.w).max(1),
         image.last_target.h.min(capped.h).max(1),
     );
-    let Some(pyramid) = image.pyramid.as_mut() else {
-        return;
-    };
-    let level_arc = match pyramid.get_or_build(0) {
-        Ok(level) => level,
-        Err(error) => {
-            events.send(InternalEvent::Failed {
-                gen: image.gen,
-                error,
-            });
-            return;
-        }
-    };
+    let canvas = Canvas::new(frame.size(), Arc::new(frame.rgba8));
     let pixels = match pool {
-        Some(pool) => pool.install(|| render::fit_pixels(&level_arc, display, transform, target)),
-        None => render::fit_pixels(&level_arc, display, transform, target),
+        Some(pool) => pool.install(|| render::fit_pixels(&canvas, display, transform, target)),
+        None => render::fit_pixels(&canvas, display, transform, target),
     };
     match pixels {
         Ok(pixels) if gen.load(Ordering::SeqCst) == image.gen => {
@@ -1405,28 +1444,26 @@ fn render_frame(
 
 // ------------------------------------------------------------------ prefetch
 
-fn prefetch_lane(jobs: Receiver<PrefetchJob>, events: EventSink, gen: Arc<AtomicU64>) {
+fn prefetch_lane(
+    jobs: Receiver<PrefetchJob>,
+    events: EventSink,
+    gen: Arc<AtomicU64>,
+    prepared: Arc<Mutex<VecDeque<Prepared>>>,
+) {
     while let Ok(job) = jobs.recv() {
         if gen.load(Ordering::SeqCst) != job.gen {
             continue;
         }
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let (mut source, _) = decode::open_source(&job.path)?;
-            let frame = source.frame(
-                0,
-                &crate::core::RenderRequest {
-                    max_dimension: None,
-                    quality: crate::core::DecodeQuality::Full,
-                },
-            )?;
-            let display = display_size(frame.size(), frame.orientation, &[]);
-            let zoom = if display.is_empty() {
-                1.0
-            } else {
-                (job.viewport.w as f32 / display.w as f32)
-                    .min(job.viewport.h as f32 / display.h as f32)
-                    .clamp(0.05, 16.0)
-            };
+            let meta = source.meta().clone();
+            let display = display_size(meta.size, meta.orientation, &[]);
+            if display.is_empty() {
+                return Ok::<_, ViewerError>(None);
+            }
+            let zoom = (job.viewport.w as f32 / display.w as f32)
+                .min(job.viewport.h as f32 / display.h as f32)
+                .clamp(0.05, 16.0);
             let target = Size::new(
                 ((display.w as f32 * zoom).round() as u32).max(1),
                 ((display.h as f32 * zoom).round() as u32).max(1),
@@ -1434,26 +1471,45 @@ fn prefetch_lane(jobs: Receiver<PrefetchJob>, events: EventSink, gen: Arc<Atomic
             if target.area() as usize * 4 > render::UPLOAD_BUDGET {
                 return Ok(None);
             }
-            let level = render::select_level(display, target, render::max_level(display));
-            let frame_size = frame.size();
-            let orientation = frame.orientation;
-            let level0 = Arc::new(Level::new(0, frame_size, Arc::new(frame.rgba8)));
-            let mut pyramid = Pyramid::new(level0, render::DECODED_BUDGET);
-            let level = pyramid.get_or_build(level)?;
-            let transform = display_transform(frame_size, orientation, &[]);
-            let pixels = render::fit_pixels(&level, display, transform, target)?;
-            Ok::<_, ViewerError>(Some((pixels, target)))
+            let long = target.w.max(target.h).min(display.w.max(display.h)).max(1);
+            let cancel = Cancel {
+                generation: &gen,
+                expected: job.gen,
+            };
+            let frame = source.frame_scaled(0, long, &cancel)?;
+            let canvas = Canvas::new(frame.size(), Arc::new(frame.rgba8));
+            let transform = display_transform(meta.size, meta.orientation, &[]);
+            let pixels = render::fit_pixels(&canvas, display, transform, target)?;
+            Ok(Some(ViewRender {
+                target,
+                pixels: Arc::new(pixels),
+            }))
         }));
         if gen.load(Ordering::SeqCst) != job.gen {
             continue;
         }
-        if let Ok(Ok(Some((pixels, size)))) = result {
-            events.send(InternalEvent::PreloadReady {
-                gen: job.gen,
-                path: job.path,
-                pixels: Arc::new(pixels),
-                size,
-            });
+        let Ok(Ok(Some(view))) = result else {
+            continue;
+        };
+        events.send(InternalEvent::PreloadReady {
+            gen: job.gen,
+            path: job.path.clone(),
+            pixels: view.pixels.clone(),
+            size: view.target,
+        });
+        let file = std::fs::metadata(&job.path).ok();
+        if let Some((mtime, size)) = file.and_then(|f| f.modified().ok().map(|t| (t, f.len()))) {
+            if let Ok(mut cache) = prepared.lock() {
+                cache.push_back(Prepared {
+                    path: job.path,
+                    mtime,
+                    size,
+                    view,
+                });
+                while cache.len() > 2 {
+                    cache.pop_front();
+                }
+            }
         }
     }
 }
@@ -1566,7 +1622,7 @@ fn write_cache(paths: &Paths, key: &ThumbKey, rgba: &[u8], size: Size) -> Result
     encoder
         .encode(rgba, size.w, size.h, image::ExtendedColorType::Rgba8)
         .map_err(|e| ViewerError::internal(format!("thumbnail encode: {e}")))?;
-    settings::write_atomic(&path, &bytes).map_err(|e| ViewerError::Io {
+    settings::write_atomic_unique(&path, &bytes).map_err(|e| ViewerError::Io {
         path: path.clone(),
         kind: e.kind(),
     })
@@ -1694,9 +1750,25 @@ fn save_image(
     state: &EditState,
     req: &SaveRequest,
 ) -> Result<(), ViewerError> {
+    // v1.2 keeps no full-resolution pixels between views, so Save As decodes
+    // the source again in its own worker (spec v1.2 §3.4).
+    let (mut source, _) = decode::open_source(&snapshot.path)?;
+    let frame = source.frame(
+        0,
+        &RenderRequest {
+            max_dimension: None,
+            quality: DecodeQuality::Full,
+        },
+    )?;
+    if frame.size() != snapshot.size {
+        return Err(ViewerError::corrupt(format!(
+            "source size changed from {}x{} to {}x{} while saving",
+            snapshot.size.w, snapshot.size.h, frame.width, frame.height
+        )));
+    }
     let (pixels, size) = render::output_pixels(
-        &snapshot.pixels,
-        snapshot.size,
+        &frame.rgba8,
+        frame.size(),
         snapshot.orientation,
         &state.edits,
     );
@@ -1903,37 +1975,18 @@ mod tests {
     #[test]
     fn tile_keys_cover_and_ring() {
         let display = Size::new(3000, 1000);
-        let keys = render::visible_tile_keys(display, 0, Rect::new(600, 600, 400, 400));
-        assert!(keys.contains(&TileKey {
-            level: 0,
-            x: 1,
-            y: 1
-        }));
-        assert!(keys.contains(&TileKey {
-            level: 0,
-            x: 0,
-            y: 0
-        }));
-        assert!(keys.contains(&TileKey {
-            level: 0,
-            x: 2,
-            y: 1
-        }));
+        let keys = render::visible_tile_keys(display, Rect::new(600, 600, 400, 400));
+        assert!(keys.contains(&TileKey { x: 1, y: 1 }));
+        assert!(keys.contains(&TileKey { x: 0, y: 0 }));
+        assert!(keys.contains(&TileKey { x: 2, y: 1 }));
         assert!(keys.iter().all(|k| k.x < 6 && k.y < 2));
     }
 
     #[test]
     fn tile_keys_at_edges_do_not_panic() {
         let display = Size::new(100, 100);
-        let keys = render::visible_tile_keys(display, 3, Rect::new(99, 99, 1, 1));
-        assert_eq!(
-            keys,
-            vec![TileKey {
-                level: 3,
-                x: 0,
-                y: 0
-            }]
-        );
+        let keys = render::visible_tile_keys(display, Rect::new(99, 99, 1, 1));
+        assert_eq!(keys, vec![TileKey { x: 0, y: 0 }]);
     }
 
     #[test]

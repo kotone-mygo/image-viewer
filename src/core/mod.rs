@@ -12,7 +12,7 @@ pub use command::{Command, CommandContext, UiMode};
 pub use edit::{display_size, display_transform, Affine, Edit, EditHistory};
 pub use order::natural_cmp;
 pub use types::{
-    Capabilities, DecodeQuality, DirEntry, EncodeOptions, Event, Format, Frame, Generation,
+    Cancel, Capabilities, DecodeQuality, DirEntry, EncodeOptions, Event, Format, Frame, Generation,
     ImageSource, Orientation, Rect, RenderRequest, SaveRequest, Size, SourceMeta, ThumbKey,
     TileKey, ViewRequest, ViewerError,
 };

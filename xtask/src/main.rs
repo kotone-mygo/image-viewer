@@ -937,7 +937,7 @@ fn bench() -> DynResult {
     }
     println!("\n| case | pixels | fit ms | tile ms | thumb ms |");
     println!("| --- | --- | --- | --- | --- |");
-    let mut pan_level0: Option<std::sync::Arc<render::Level>> = None;
+    let mut pan_canvas: Option<render::Canvas> = None;
     for (label, width, height) in [
         ("8 MP", 3266u32, 2449u32),
         ("24 MP", 6000, 4000),
@@ -945,48 +945,38 @@ fn bench() -> DynResult {
     ] {
         let pixels = gradient(width, height);
         let size = Size::new(width, height);
-        let level0 = std::sync::Arc::new(render::Level::new(0, size, std::sync::Arc::new(pixels)));
+        let canvas = render::Canvas::new(size, std::sync::Arc::new(pixels));
         if label == "100 MP" {
-            pan_level0 = Some(level0.clone());
+            pan_canvas = Some(canvas.clone());
         }
-        let target = render::select_level(size, Size::new(1920, 1080), render::max_level(size));
         let start = Instant::now();
-        let mut pyramid = render::Pyramid::new(level0.clone(), render::DECODED_BUDGET);
-        let level = pyramid.get_or_build(target).expect("level");
+        render::fit_pixels(&canvas, size, Affine::IDENTITY, Size::new(1920, 1080)).expect("fit");
         let fit_ms = start.elapsed().as_secs_f64() * 1000.0;
 
         let start = Instant::now();
-        render::fit_pixels(&level, size, Affine::IDENTITY, Size::new(1920, 1080)).expect("fit");
-        let render_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-        let start = Instant::now();
         let _ = render::tile_pixels(
-            &level0,
+            &canvas,
             size,
             Affine::IDENTITY,
-            image_viewer::core::TileKey {
-                level: 0,
-                x: 0,
-                y: 0,
-            },
+            image_viewer::core::TileKey { x: 0, y: 0 },
             false,
         );
         let tile_ms = start.elapsed().as_secs_f64() * 1000.0;
 
         let start = Instant::now();
-        let _ = render::thumbnail_rgba(&level0.data, size, 256).expect("thumb");
+        let _ = render::thumbnail_rgba(&canvas.data, size, 256).expect("thumb");
         let thumb_ms = start.elapsed().as_secs_f64() * 1000.0;
 
         println!(
             "| {label} | {} | {:.1} | {:.1} | {:.1} |",
             size.area(),
-            fit_ms + render_ms,
+            fit_ms,
             tile_ms,
             thumb_ms
         );
     }
-    if let Some(level0) = pan_level0 {
-        let size = level0.size;
+    if let Some(canvas) = pan_canvas {
+        let size = canvas.size;
         let viewport = Size::new(1920, 1080);
         let frames = 30u32;
         let mut max_upload = 0usize;
@@ -999,10 +989,10 @@ fn bench() -> DynResult {
             let y = (i * 53) % max_y.max(1);
             let rect =
                 image_viewer::core::Rect::new(x, y, viewport.w.min(size.w), viewport.h.min(size.h));
-            let keys = render::visible_tile_keys(size, 0, rect);
+            let keys = render::visible_tile_keys(size, rect);
             tile_count = tile_count.max(keys.len());
             for key in keys {
-                let (pixels, _) = render::tile_pixels(&level0, size, Affine::IDENTITY, key, true);
+                let (pixels, _) = render::tile_pixels(&canvas, size, Affine::IDENTITY, key, true);
                 max_upload = max_upload.max(pixels.len());
             }
         }
@@ -1018,15 +1008,14 @@ fn bench() -> DynResult {
     }
 
     let anim_size = Size::new(512, 512);
-    let anim_level = std::sync::Arc::new(render::Level::new(
-        0,
+    let anim_canvas = render::Canvas::new(
         anim_size,
         std::sync::Arc::new(gradient(anim_size.w, anim_size.h)),
-    ));
+    );
     let anim_frames = 60u32;
     let start = Instant::now();
     for _ in 0..anim_frames {
-        render::fit_pixels(&anim_level, anim_size, Affine::IDENTITY, anim_size).expect("frame");
+        render::fit_pixels(&anim_canvas, anim_size, Affine::IDENTITY, anim_size).expect("frame");
     }
     let elapsed = start.elapsed().as_secs_f64();
     println!("\n### Animation (512x512 fit, 60 frames)");

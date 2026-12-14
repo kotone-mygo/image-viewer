@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use image_viewer::app::Engine;
 use image_viewer::core::{
-    Edit, EncodeOptions, Event, Format, Generation, Orientation, Rect, SaveRequest, Size, ThumbKey,
-    ViewRequest,
+    DecodeQuality, Edit, EncodeOptions, Event, Format, Generation, Orientation, Rect, SaveRequest,
+    Size, ThumbKey, ViewRequest,
 };
 use image_viewer::decode;
 use image_viewer::settings::Paths;
@@ -77,9 +77,9 @@ fn fit_and_tile_requests_return_pixels() {
 
     engine.request_view(
         gen,
-        ViewRequest::Fit {
-            level: 0,
+        ViewRequest::Decode {
             target: Size::new(2, 1),
+            quality: image_viewer::core::DecodeQuality::Full,
         },
     );
     let display = wait_for(
@@ -103,7 +103,6 @@ fn fit_and_tile_requests_return_pixels() {
     engine.request_view(
         gen,
         ViewRequest::Tiles {
-            level: 0,
             rect: Rect::full(Size::new(4, 2)),
             scale: 1.0,
         },
@@ -115,7 +114,6 @@ fn fit_and_tile_requests_return_pixels() {
     );
     match tile {
         Event::TileReady { key, pixels, .. } => {
-            assert_eq!(key.level, 0);
             assert_eq!(key.x, 0);
             assert_eq!(key.y, 0);
             assert_eq!(pixels.len(), 4 * 2 * 4);
@@ -469,9 +467,9 @@ fn multipage_tiff_switches_pages_with_per_page_meta() {
     engine.reset_edits(second, page_meta.size, page_meta.orientation);
     engine.request_view(
         second,
-        ViewRequest::Fit {
-            level: 0,
+        ViewRequest::Decode {
             target: page_meta.size,
+            quality: image_viewer::core::DecodeQuality::Full,
         },
     );
     match wait_for(
@@ -726,3 +724,79 @@ fn frame_count(path: &Path) -> u32 {
 
 #[allow(dead_code)]
 fn unused(_: PathBuf) {}
+
+#[test]
+fn open_defers_pixels_until_a_view_is_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(paths_for(dir.path()));
+    let src = dir.path().join("a.png");
+    write_pixels(&src);
+    let (gen, meta) = open(&engine, &src);
+    assert_eq!(meta.size, Size::new(4, 2));
+
+    // v1.2 opens for metadata only; a texture only arrives once the UI asks
+    // for a view size (ADR-0009).
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline {
+        for event in engine.poll() {
+            assert!(
+                !matches!(event, Event::DisplayReady { .. }),
+                "opening must not decode display pixels"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    engine.request_view(
+        gen,
+        ViewRequest::Decode {
+            target: Size::new(2, 1),
+            quality: DecodeQuality::Full,
+        },
+    );
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::DisplayReady { gen: g, .. } if *g == gen),
+        "DisplayReady",
+    ) {
+        Event::DisplayReady { pixels, size, .. } => {
+            assert_eq!(size, Size::new(2, 1));
+            assert_eq!(pixels.len(), 2 * 4);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn prefetched_neighbour_is_ready_when_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(paths_for(dir.path()));
+    let a = dir.path().join("a.png");
+    let b = dir.path().join("b.png");
+    write_pixels(&a);
+    write_pixels(&b);
+    let (gen, _) = open(&engine, &a);
+    assert!(engine.try_prefetch(gen, b.clone(), Size::new(4, 2)));
+    wait_for(
+        &engine,
+        |event| matches!(event, Event::PreloadReady { .. }),
+        "PreloadReady",
+    );
+
+    let (gen_b, _) = open(&engine, &b);
+    engine.request_view(
+        gen_b,
+        ViewRequest::Decode {
+            target: Size::new(4, 2),
+            quality: DecodeQuality::Full,
+        },
+    );
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::DisplayReady { gen, .. } if *gen == gen_b),
+        "DisplayReady",
+    ) {
+        Event::DisplayReady { size, .. } => assert_eq!(size, Size::new(4, 2)),
+        _ => unreachable!(),
+    }
+}
