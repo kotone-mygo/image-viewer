@@ -8,3 +8,4 @@ pub(crate) mod capture;
 
 pub use engine::{EditState, Engine};
 pub use viewer::{run, ViewerApp};
+pub(crate) mod perf;

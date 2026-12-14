@@ -6,10 +6,11 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 
+use crate::app::perf;
 use crate::core::{
     display_size, display_transform, Cancel, DecodeQuality, DirEntry, Edit, Event, Format,
     Generation, ImageSource, Orientation, RenderRequest, SaveRequest, Size, SourceMeta, ThumbKey,
@@ -209,6 +210,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(paths: Paths) -> Engine {
+        perf::init_from_env();
         let (jobs_tx, jobs_rx) = bounded::<Job>(JOB_CHANNEL);
         let (events_tx, events_rx) = bounded::<InternalEvent>(EVENT_CHANNEL);
         let events_tx = EventSink::new(events_tx);
@@ -743,6 +745,9 @@ impl Engine {
 
 struct Active {
     gen: Generation,
+    path: PathBuf,
+    /// Time from `Engine::open` to the metadata event, when perf is enabled.
+    open_ms: u64,
     source: Box<dyn ImageSource>,
     meta: SourceMeta,
     page: u32,
@@ -934,6 +939,8 @@ fn open_image(
     if gen.load(Ordering::SeqCst) != gen_at_open {
         return None;
     }
+    perf::note_open();
+    let started = Instant::now();
     // v1.2: opening resolves metadata only; pixels come from the first
     // `ViewRequest::Decode` at the size the window actually needs (ADR-0009).
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1019,6 +1026,8 @@ fn open_image(
     let target = cap_size(meta.size, 4096);
     Some(Active {
         gen: gen_at_open,
+        path,
+        open_ms: started.elapsed().as_millis() as u64,
         source,
         meta: meta.clone(),
         page: 0,
@@ -1236,6 +1245,7 @@ fn render_view(
             // size; the GPU handles the ≤16× upscale (spec v1.2 §3.4).
             let long = target.w.max(target.h).min(display.w.max(display.h)).max(1);
             let page = image.page;
+            let decode_started = Instant::now();
             // Reserve room before allocating a new view render.
             make_room(image, prepared, target.area() as usize * 4);
             let cancel = Cancel {
@@ -1273,6 +1283,8 @@ fn render_view(
                     "decoder ignored max_dimension; view render will be downscaled"
                 );
             }
+            let decode_ms = decode_started.elapsed().as_millis() as u64;
+            let fit_started = Instant::now();
             let canvas = Canvas::new(frame.size(), Arc::new(frame.rgba8));
             let result = match pool {
                 Some(pool) => pool.install(|| {
@@ -1304,6 +1316,25 @@ fn render_view(
                         pixels,
                         size: target,
                     });
+                    if perf::enabled() {
+                        let fit_ms = fit_started.elapsed().as_millis() as u64;
+                        let (opens, stats, writes) = perf::take_counters();
+                        tracing::info!(
+                            target: "perf",
+                            path = %image.path.display(),
+                            width = image.meta.size.w,
+                            height = image.meta.size.h,
+                            target_w = target.w,
+                            target_h = target.h,
+                            open_ms = image.open_ms,
+                            decode_ms,
+                            fit_ms,
+                            opens,
+                            stats,
+                            writes,
+                            "perf"
+                        );
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -1796,6 +1827,7 @@ fn scan_dir(
         if !show_hidden && name.starts_with('.') {
             continue;
         }
+        perf::note_stat();
         let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
         };

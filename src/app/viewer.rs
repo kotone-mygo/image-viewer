@@ -1160,6 +1160,7 @@ impl ViewerApp {
     }
 
     fn save_state(&mut self) {
+        crate::app::perf::note_write();
         if let Err(error) = settings::save_state(&self.paths.state_path(), &self.state) {
             tracing::warn!("state save failed: {error}");
         }

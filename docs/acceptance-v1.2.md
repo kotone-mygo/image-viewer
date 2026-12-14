@@ -17,7 +17,7 @@
 | 首畫面 | app 的 perf log（`IMAGE_VIEWER_PERF=1`）：指令時間 → `DisplayReady` 的 texture 上傳完成 |
 | CPU | Windows 資源監視器，靜止 10 秒的平均；另記換圖 10 次的峰值 |
 | 磁碟 | 資源監視器的讀寫 bytes／秒，配合 perf log 的 `read_bytes`／`writes` |
-| sibling I/O | perf log 的 `sibling_io`：一次換圖內對「非當前檔」的 `stat`＋open 次數 |
+| I/O 計數 | perf log 的 `opens`／`stats`／`writes`：一次顯示渲染之前累計的開檔、`stat`、原子寫入次數（逐檔 `read_bytes` 與 `sibling_io` 仍未instrumented，量測時以資源監視器搭配判讀） |
 | 工作集 | 工作管理員的記憶體（私人工作集），fit 穩定後與 100% 穩定後各記一次 |
 | CPU baseline | `cargo xtask bench`（release、Linux），只做回歸比較 |
 
