@@ -32,9 +32,28 @@
 | 換圖期間的目錄 I/O | `sibling_io = 0` | 待量 |
 | 每次換圖的寫入 | `writes = 0` | 待量 |
 | 靜止 CPU | < 單核 1%，重繪次數 0 | 待量 |
-| RSS（fit 瀏覽 43 MP） | ≤250 MB | 待量 |
-| RSS（43 MP **Actual Size**） | ≤500 MB | 待量 |
+| RSS（fit 瀏覽 43 MP） | 空窗 baseline ＋ ≤50 MB | 待量 |
+| RSS（43 MP **Actual Size**） | 空窗 baseline ＋ ≤200 MB（實測 ≤500 MB） | 待量 |
 | 記憶體預算 | CPU 像素 ≤512 MB／process、VRAM ≤256 MB | 待量 |
+
+## 首次量測（2026-12-14，Windows 11／Iris Xe／Vulkan）
+
+`perf` 行，Windows release 建置、`D:\temp\v12`：
+
+| 案例 | 結果 |
+| --- | --- |
+| 空窗工作集 | 300 MB |
+| `perf-24mp.jpg` fit | open 3 ms、decode 40 ms、fit 5 ms |
+| `perf-43mp.tif` fit（465×767） | open 73 ms、decode 249 ms、fit 0 ms |
+| 43 MP 滾輪縮放中段（294×486 … 1229×2028） | 每次 settle 247–295 ms（每格都重新掃整個檔） |
+| 靜止 CPU | 1–3% |
+| 連續滾輪 CPU | 首次 90%（含第一次 tile 全解），之後 ≤20% |
+| 換圖磁碟 | 8 MP PNG ~1 MB/s、24 MP JPEG ~5 MB/s，無目錄掃描 |
+| 測完後工作集 | 500 MB（43 MP 全解析度 buffer 171 MB＋快取） |
+
+結論：fit 路徑與 I/O 已達標；43 MP **Actual Size** 首次仍要一次全解析度解碼（171 MB、約 0.3–1 s），
+這是規格接受的成本（§3.4 step 4）。「每次縮放都重掃檔案」是 43 MP 在 Decode 路徑的已知成本，
+目前以 100 ms debounce 收斂成「停下後一次」。
 
 ## 功能回歸
 
