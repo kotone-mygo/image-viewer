@@ -559,3 +559,41 @@ fn tiff_frame_scaled_streams_strips() {
     assert_eq!(frame.rgba8.len(), frame.size().area() as usize * 4);
     assert!(frame.rgba8.as_chunks::<4>().0.iter().any(|px| px[3] == 255));
 }
+
+#[test]
+fn png_frame_scaled_streams_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream.png");
+    let (w, h) = (200u32, 100u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgba.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 64, 255]);
+        }
+    }
+    image::save_buffer_with_format(
+        &path,
+        &rgba,
+        w,
+        h,
+        image::ExtendedColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+
+    let (mut source, _) = decode::open_source(&path).unwrap();
+    let generation = std::sync::atomic::AtomicU64::new(11);
+    let cancel = Cancel {
+        generation: &generation,
+        expected: 11,
+    };
+    let frame = source.frame_scaled(0, 50, &cancel).unwrap();
+    assert!(
+        frame.size().w <= 100 && frame.size().h <= 100,
+        "expected rows to be downsampled, got {}x{}",
+        frame.width,
+        frame.height
+    );
+    assert_eq!(frame.rgba8.len(), frame.size().area() as usize * 4);
+    assert!(frame.rgba8.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+}

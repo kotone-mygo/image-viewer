@@ -8,7 +8,8 @@ use std::time::Duration;
 use png::{BlendOp, ColorType, DecodingError, DisposeOp, Transformations};
 
 use crate::core::{
-    Capabilities, Format, Frame, ImageSource, RenderRequest, Size, SourceMeta, ViewerError,
+    Capabilities, Format, Frame, ImageSource, Orientation, RenderRequest, Size, SourceMeta,
+    ViewerError,
 };
 
 use super::metadata::SourceMetadata;
@@ -46,30 +47,8 @@ pub fn open(path: &Path, metadata: SourceMetadata) -> Result<Box<dyn ImageSource
         return Ok(Box::new(source));
     }
 
-    let mut reader = reader;
-    let mut buf = vec![
-        0u8;
-        reader
-            .output_buffer_size()
-            .ok_or_else(|| corrupt("PNG frame is too large"))?
-    ];
-    let output = reader
-        .next_frame(&mut buf)
-        .map_err(|e| map_error(path, e))?;
-    let rgba = convert(
-        &buf[..output.buffer_size()],
-        output.color_type,
-        output.width,
-        output.height,
-    )?;
-    let frame = frame(
-        output.width,
-        output.height,
-        rgba,
-        metadata.orientation,
-        metadata.icc.as_deref().map(|v| v.to_vec()),
-        None,
-    );
+    // v1.2: no pixels at open. The frame is decoded (and box-downsampled)
+    // when a view actually asks for it (ADR-0009).
     let meta = meta(
         Format::Png,
         size,
@@ -85,7 +64,7 @@ pub fn open(path: &Path, metadata: SourceMetadata) -> Result<Box<dyn ImageSource
     Ok(Box::new(StaticPng {
         path: path.to_path_buf(),
         meta,
-        frame: Some(frame),
+        frame: None,
         exif: metadata.exif,
     }))
 }
@@ -109,23 +88,150 @@ impl ImageSource for StaticPng {
         if let Some(frame) = self.frame.take() {
             return Ok(frame);
         }
-        let mut source = open(
+        decode_frame(
             &self.path,
-            SourceMetadata {
-                orientation: self.meta.orientation,
-                icc: self
-                    .meta
-                    .icc_profile
-                    .clone()
-                    .map(|v| Arc::from(v.into_boxed_slice())),
-                exif: self.exif.clone(),
-            },
-        )?;
-        source.frame(0, req)
+            self.meta.orientation,
+            self.meta.icc_profile.clone(),
+            req,
+        )
+    }
+
+    fn frame_scaled(
+        &mut self,
+        index: u32,
+        target: u32,
+        cancel: &crate::core::Cancel<'_>,
+    ) -> Result<Frame, ViewerError> {
+        if index != 0 {
+            return Err(corrupt("PNG has a single frame"));
+        }
+        if let Some(frame) = self.frame.take() {
+            return Ok(frame);
+        }
+        match stream_rows(
+            &self.path,
+            self.meta.orientation,
+            self.meta.icc_profile.clone(),
+            target,
+            cancel,
+        ) {
+            Ok(frame) => Ok(frame),
+            Err(_) => self.frame(
+                0,
+                &RenderRequest {
+                    max_dimension: Some(target),
+                    quality: crate::core::DecodeQuality::Full,
+                },
+            ),
+        }
     }
 
     fn raw_exif(&self) -> Option<Arc<[u8]>> {
         self.exif.clone()
+    }
+}
+
+fn decode_frame(
+    path: &Path,
+    orientation: Orientation,
+    icc: Option<Vec<u8>>,
+    _req: &RenderRequest,
+) -> Result<Frame, ViewerError> {
+    let file = std::fs::File::open(path).map_err(|e| io_error(path, &e))?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| map_error(path, e))?;
+    let mut buf = vec![
+        0u8;
+        reader
+            .output_buffer_size()
+            .ok_or_else(|| corrupt("PNG frame is too large"))?
+    ];
+    let output = reader
+        .next_frame(&mut buf)
+        .map_err(|e| map_error(path, e))?;
+    let rgba = convert(
+        &buf[..output.buffer_size()],
+        output.color_type,
+        output.width,
+        output.height,
+    )?;
+    Ok(frame(
+        output.width,
+        output.height,
+        rgba,
+        orientation,
+        icc,
+        None,
+    ))
+}
+
+/// Row-streamed decode: every source row is box-averaged straight into the
+/// target buffer (spec v1.2 §3.4 / S2).
+fn stream_rows(
+    path: &Path,
+    orientation: Orientation,
+    icc: Option<Vec<u8>>,
+    target: u32,
+    cancel: &crate::core::Cancel<'_>,
+) -> Result<Frame, ViewerError> {
+    let file = std::fs::File::open(path).map_err(|e| io_error(path, &e))?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(
+        Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().map_err(|e| map_error(path, e))?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    let size = Size::new(w, h);
+    check_size(size, Format::Png)?;
+    let scale = (target.max(1) as f32 / w.max(h) as f32).min(1.0);
+    let tw = ((w as f32 * scale).round() as u32).max(1);
+    let th = ((h as f32 * scale).round() as u32).max(1);
+    if tw >= w || th >= h {
+        return Err(unsupported_scale());
+    }
+    let pixels = tw as usize * th as usize;
+    let mut sums = vec![0u64; pixels * 4];
+    let mut counts = vec![0u32; pixels];
+    let mut sy: u32 = 0;
+    while let Some(row) = reader.next_row().map_err(|e| map_error(path, e))? {
+        if cancel.cancelled() {
+            break;
+        }
+        let data = row.data();
+        let ty = (sy as u64 * th as u64 / h as u64) as u32;
+        // ALPHA transform guarantees RGBA8 rows.
+        for x in 0..w {
+            let tx = (x as u64 * tw as u64 / w as u64) as usize;
+            if tx >= tw as usize {
+                continue;
+            }
+            let si = x as usize * 4;
+            if si + 4 > data.len() {
+                break;
+            }
+            let di = (ty as usize * tw as usize + tx) * 4;
+            for channel in 0..4 {
+                sums[di + channel] += u64::from(data[si + channel]);
+            }
+            counts[ty as usize * tw as usize + tx] += 1;
+        }
+        sy += 1;
+    }
+    let mut out = vec![0u8; sums.len()];
+    for (i, count) in counts.iter().enumerate() {
+        let n = u64::from((*count).max(1));
+        for channel in 0..4 {
+            out[i * 4 + channel] = (sums[i * 4 + channel] / n) as u8;
+        }
+    }
+    Ok(frame(tw, th, out, orientation, icc, None))
+}
+
+fn unsupported_scale() -> ViewerError {
+    ViewerError::Unsupported {
+        format: Format::Png,
+        detail: "no reduction requested".to_owned(),
     }
 }
 
