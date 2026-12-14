@@ -421,8 +421,18 @@ fn scan_filters_and_marks_bad_magic() {
     assert!(names.contains(&"b.jpg"));
     assert!(!names.contains(&".hidden.png"));
     assert!(!names.contains(&"notes.txt"));
+    // v1.2 scans by extension only; the magic check moves to the open.
     let bad = entries.iter().find(|e| e.name == "b.jpg").unwrap();
-    assert_eq!(bad.format, None, "magic mismatch keeps the entry with ⚠");
+    assert_eq!(bad.format, Some(Format::Jpeg));
+    let gen = engine.open(dir.path().join("b.jpg"));
+    match wait_for(
+        &engine,
+        |event| matches!(event, Event::Failed { gen: g, .. } if *g == gen),
+        "open failure",
+    ) {
+        Event::Failed { .. } => {}
+        _ => unreachable!(),
+    }
     let good = entries.iter().find(|e| e.name == "a.png").unwrap();
     assert_eq!(good.format, Some(Format::Png));
 }
@@ -768,7 +778,7 @@ fn open_defers_pixels_until_a_view_is_requested() {
 }
 
 #[test]
-fn prefetched_neighbour_is_ready_when_opened() {
+fn prefetch_then_open_neighbour_displays() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(paths_for(dir.path()));
     let a = dir.path().join("a.png");

@@ -1709,16 +1709,14 @@ fn scan_dir(
         let Some(ext_format) = Format::from_path(&entry.path()) else {
             continue;
         };
+        // v1.2: a scan only stats entries; magic is verified when the file is
+        // opened, so a directory of N files costs N stats, not N opens.
         let path = std::path::absolute(entry.path()).unwrap_or_else(|_| entry.path());
-        let magic = decode::read_head(&path)
-            .ok()
-            .and_then(|head| decode::magic_format(&head));
-        let format = if decode::magic_matches(ext_format, magic) {
-            Some(ext_format)
-        } else {
-            None
-        };
-        list.push(DirEntry { path, name, format });
+        list.push(DirEntry {
+            path,
+            name,
+            format: Some(ext_format),
+        });
     }
     list.sort_by(|a, b| crate::core::natural_cmp(&a.path, &b.path));
     let mut first = true;
@@ -1752,6 +1750,13 @@ fn save_image(
 ) -> Result<(), ViewerError> {
     // v1.2 keeps no full-resolution pixels between views, so Save As decodes
     // the source again in its own worker (spec v1.2 §3.4).
+    let bytes = snapshot.size.area() * 4;
+    if bytes > render::DECODED_BUDGET as u64 {
+        return Err(ViewerError::ResourceLimit {
+            limit: "512 MB decoded pixels",
+            actual: bytes,
+        });
+    }
     let (mut source, _) = decode::open_source(&snapshot.path)?;
     let frame = source.frame(
         0,

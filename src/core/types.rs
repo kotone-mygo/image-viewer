@@ -63,6 +63,9 @@ impl Format {
                 | Format::Avif
                 | Format::Psd
                 | Format::Svg
+                | Format::Tiff
+                | Format::Bmp
+                | Format::Qoi
         )
     }
 

@@ -68,10 +68,6 @@ impl Canvas {
     pub fn new(size: Size, data: Arc<Vec<u8>>) -> Canvas {
         Canvas { size, data }
     }
-
-    pub fn bytes(&self) -> usize {
-        self.data.len()
-    }
 }
 
 /// Tile keys covering `rect` (full display coordinates) plus a one-tile ring.

@@ -1283,7 +1283,7 @@ impl ViewerApp {
         let fits_texture = target.w as usize <= self.max_texture
             && target.h as usize <= self.max_texture
             && target.area() as usize * 4 <= render::UPLOAD_BUDGET;
-        if self.zoom == Zoom::Fit && fits_texture {
+        if fits_texture {
             self.tiling = false;
             let sig = ViewSig::Decode { target };
             let want = self.display_tex_sig.as_ref() != Some(&sig);
@@ -2718,8 +2718,7 @@ impl ViewerApp {
             return;
         }
         let use_tiles = !scalable
-            && (self.zoom != Zoom::Fit
-                || image_rect.width() as usize > self.max_texture
+            && (image_rect.width() as usize > self.max_texture
                 || image_rect.height() as usize > self.max_texture
                 || self.tiling);
         if use_tiles {
