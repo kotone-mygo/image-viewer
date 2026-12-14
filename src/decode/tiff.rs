@@ -14,7 +14,7 @@ use tiff::tags::Tag;
 use tiff::ColorType;
 
 use crate::core::{
-    Capabilities, Format, Frame, ImageSource, Orientation, RenderRequest, Size, SourceMeta,
+    Cancel, Capabilities, Format, Frame, ImageSource, Orientation, RenderRequest, Size, SourceMeta,
     ViewerError,
 };
 
@@ -123,9 +123,117 @@ impl ImageSource for TiffSource {
             None,
         ))
     }
+
+    fn frame_scaled(
+        &mut self,
+        index: u32,
+        target: u32,
+        cancel: &Cancel<'_>,
+    ) -> Result<Frame, ViewerError> {
+        match self.stream_strips(index, target, cancel) {
+            Ok(frame) => Ok(frame),
+            Err(_) => self.frame(
+                index,
+                &RenderRequest {
+                    max_dimension: Some(target),
+                    quality: crate::core::DecodeQuality::Full,
+                },
+            ),
+        }
+    }
 }
 
 impl TiffSource {
+    /// Stream the page strip by strip and box-average straight into the
+    /// display buffer. Falls back to the whole-frame decode for layouts the
+    /// crate cannot chunk (tiles, JPEG-compressed strips, 16-bit samples)
+    /// (spec v1.2 §3.4 / S2).
+    fn stream_strips(
+        &mut self,
+        index: u32,
+        target: u32,
+        cancel: &Cancel<'_>,
+    ) -> Result<Frame, ViewerError> {
+        let slot = self.check_index(index)?;
+        let path = self.path.clone();
+        self.decoder
+            .seek_to_image(slot)
+            .map_err(|error| map_tiff(&path, error))?;
+        let page = read_page_info(&mut self.decoder, &path)?;
+        let color = self
+            .decoder
+            .colortype()
+            .map_err(|error| map_tiff(&path, error))?;
+        reject_variant(color)?;
+        if self.decoder.get_tag_u32(Tag::PlanarConfiguration).ok() == Some(2) {
+            return Err(unsupported("planar configuration"));
+        }
+        let strips = self
+            .decoder
+            .strip_count()
+            .map_err(|error| map_tiff(&path, error))?;
+        if strips == 0 {
+            return Err(unsupported("no strips"));
+        }
+        let src = page.size;
+        let scale = (target.max(1) as f32 / src.w.max(src.h) as f32).min(1.0);
+        let tw = ((src.w as f32 * scale).round() as u32).max(1);
+        let th = ((src.h as f32 * scale).round() as u32).max(1);
+        if tw >= src.w || th >= src.h {
+            return Err(unsupported("no reduction"));
+        }
+        let pixels = tw as usize * th as usize;
+        let mut sums = vec![0u64; pixels * 4];
+        let mut counts = vec![0u32; pixels];
+        let mut start_row: u32 = 0;
+        for chunk in 0..strips {
+            if cancel.cancelled() {
+                break;
+            }
+            let (cw, ch) = self.decoder.chunk_data_dimensions(chunk);
+            let data = match self
+                .decoder
+                .read_chunk(chunk)
+                .map_err(|error| map_tiff(&path, error))?
+            {
+                DecodingResult::U8(data) => data,
+                _ => return Err(unsupported("streaming sample type")),
+            };
+            let rgba = convert_u8(&data, color, Size::new(cw, ch))?;
+            for row in 0..ch {
+                let sy = start_row + row;
+                if sy >= src.h {
+                    break;
+                }
+                let ty = (sy as u64 * th as u64 / src.h as u64) as usize;
+                if ty >= th as usize {
+                    continue;
+                }
+                for x in 0..cw.min(src.w) {
+                    let tx = (x as u64 * tw as u64 / src.w as u64) as usize;
+                    if tx >= tw as usize {
+                        continue;
+                    }
+                    let si = (row as usize * cw as usize + x as usize) * 4;
+                    let di = (ty * tw as usize + tx) * 4;
+                    for channel in 0..4 {
+                        sums[di + channel] += u64::from(rgba[si + channel]);
+                    }
+                    counts[ty * tw as usize + tx] += 1;
+                }
+            }
+            start_row = start_row.saturating_add(ch);
+        }
+        let mut out = vec![0u8; sums.len()];
+        for (i, count) in counts.iter().enumerate() {
+            let n = u64::from((*count).max(1));
+            for channel in 0..4 {
+                out[i * 4 + channel] = (sums[i * 4 + channel] / n) as u8;
+            }
+        }
+        Ok(frame(tw, th, out, page.orientation, page.icc, None))
+    }
+
     /// Page indexes are part of the public API contract: out of range is an
     /// internal error, not a corrupt file (v1.1 §3.6).
     fn check_index(&self, index: u32) -> Result<usize, ViewerError> {

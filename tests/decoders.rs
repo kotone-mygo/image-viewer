@@ -523,3 +523,39 @@ fn jpeg_frame_scaled_uses_a_reduced_decode() {
     );
     assert_eq!(frame.rgba8.len(), frame.size().area() as usize * 4);
 }
+
+#[test]
+fn tiff_frame_scaled_streams_strips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream.tif");
+    let (w, h) = (200u32, 100u32);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+        }
+    }
+    {
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = tiff::encoder::TiffEncoder::new(std::io::BufWriter::new(file)).unwrap();
+        encoder
+            .write_image::<tiff::encoder::colortype::RGB8>(w, h, &rgb)
+            .unwrap();
+    }
+
+    let (mut source, _) = decode::open_source(&path).unwrap();
+    let generation = std::sync::atomic::AtomicU64::new(9);
+    let cancel = Cancel {
+        generation: &generation,
+        expected: 9,
+    };
+    let frame = source.frame_scaled(0, 50, &cancel).unwrap();
+    assert!(
+        frame.size().w <= 100 && frame.size().h <= 100,
+        "expected the strip stream to downsample, got {}x{}",
+        frame.width,
+        frame.height
+    );
+    assert_eq!(frame.rgba8.len(), frame.size().area() as usize * 4);
+    assert!(frame.rgba8.as_chunks::<4>().0.iter().any(|px| px[3] == 255));
+}
