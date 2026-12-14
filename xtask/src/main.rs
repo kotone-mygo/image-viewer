@@ -950,12 +950,14 @@ fn bench() -> DynResult {
             pan_canvas = Some(canvas.clone());
         }
         let start = Instant::now();
-        render::fit_pixels(&canvas, size, Affine::IDENTITY, Size::new(1920, 1080)).expect("fit");
+        render::fit_pixels(&canvas, size, size, Affine::IDENTITY, Size::new(1920, 1080))
+            .expect("fit");
         let fit_ms = start.elapsed().as_secs_f64() * 1000.0;
 
         let start = Instant::now();
         let _ = render::tile_pixels(
             &canvas,
+            size,
             size,
             Affine::IDENTITY,
             image_viewer::core::TileKey { x: 0, y: 0 },
@@ -992,7 +994,8 @@ fn bench() -> DynResult {
             let keys = render::visible_tile_keys(size, rect);
             tile_count = tile_count.max(keys.len());
             for key in keys {
-                let (pixels, _) = render::tile_pixels(&canvas, size, Affine::IDENTITY, key, true);
+                let (pixels, _) =
+                    render::tile_pixels(&canvas, size, size, Affine::IDENTITY, key, true);
                 max_upload = max_upload.max(pixels.len());
             }
         }
@@ -1015,7 +1018,14 @@ fn bench() -> DynResult {
     let anim_frames = 60u32;
     let start = Instant::now();
     for _ in 0..anim_frames {
-        render::fit_pixels(&anim_canvas, anim_size, Affine::IDENTITY, anim_size).expect("frame");
+        render::fit_pixels(
+            &anim_canvas,
+            anim_size,
+            anim_size,
+            Affine::IDENTITY,
+            anim_size,
+        )
+        .expect("frame");
     }
     let elapsed = start.elapsed().as_secs_f64();
     println!("\n### Animation (512x512 fit, 60 frames)");

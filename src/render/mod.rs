@@ -160,18 +160,22 @@ pub fn output_pixels(
 /// `canvas.size / full_display` on each axis.
 pub fn fit_pixels(
     canvas: &Canvas,
-    full_display: Size,
+    src: Size,
+    display: Size,
     transform: Affine,
     out: Size,
 ) -> Result<Vec<u8>, ViewerError> {
     if out.is_empty() {
         return Ok(Vec::new());
     }
-    if full_display.is_empty() || canvas.size.is_empty() {
+    if display.is_empty() || src.is_empty() || canvas.size.is_empty() {
         return Ok(vec![0; out.area() as usize * 4]);
     }
-    let ratio_x = canvas.size.w as f64 / full_display.w as f64;
-    let ratio_y = canvas.size.h as f64 / full_display.h as f64;
+    // `transform` already maps display coordinates to *source* coordinates, so
+    // the canvas ratio must be canvas/source — not canvas/display, which is
+    // wrong whenever Orientation or an Edit changes the display size.
+    let ratio_x = canvas.size.w as f64 / src.w as f64;
+    let ratio_y = canvas.size.h as f64 / src.h as f64;
     let axis_aligned = transform.a == 1 && transform.b == 0 && transform.c == 0 && transform.d == 1;
     if axis_aligned && transform.tx >= 0 && transform.ty >= 0 {
         // Common path: crop an axis-aligned source region and let FIR do a
@@ -181,8 +185,8 @@ pub fn fit_pixels(
         // The requested display width can be up to one destination pixel wider
         // than the remaining canvas; clamp the crop box to its boundaries (FIR
         // rejects an out-of-bounds crop).
-        let width = (full_display.w as f64 * ratio_x).min(canvas.size.w as f64 - left);
-        let height = (full_display.h as f64 * ratio_y).min(canvas.size.h as f64 - top);
+        let width = (display.w as f64 * ratio_x).min(canvas.size.w as f64 - left);
+        let height = (display.h as f64 * ratio_y).min(canvas.size.h as f64 - top);
         if width >= 1.0 && height >= 1.0 {
             let src = fir::images::ImageRef::new(
                 canvas.size.w,
@@ -202,8 +206,8 @@ pub fn fit_pixels(
         }
     }
 
-    let step_x = full_display.w as f32 / out.w as f32;
-    let step_y = full_display.h as f32 / out.h as f32;
+    let step_x = display.w as f32 / out.w as f32;
+    let step_y = display.h as f32 / out.h as f32;
     let nearest = false;
     Ok(sample_grid(out, |x, y| {
         let dx = (x as f32 + 0.5) * step_x;
@@ -233,14 +237,15 @@ pub fn tile_full_rect(display: Size, key: TileKey) -> Rect {
 /// Tile path: upright display-oriented 512² tile pixels.
 pub fn tile_pixels(
     canvas: &Canvas,
-    full_display: Size,
+    src: Size,
+    display: Size,
     transform: Affine,
     key: TileKey,
     nearest: bool,
 ) -> (Vec<u8>, Size) {
-    let size = tile_pixel_size(full_display, key);
-    let ratio_x = canvas.size.w as f64 / full_display.w.max(1) as f64;
-    let ratio_y = canvas.size.h as f64 / full_display.h.max(1) as f64;
+    let size = tile_pixel_size(display, key);
+    let ratio_x = canvas.size.w as f64 / src.w.max(1) as f64;
+    let ratio_y = canvas.size.h as f64 / src.h.max(1) as f64;
     let origin_x = key.x * TILE;
     let origin_y = key.y * TILE;
     let pixels = sample_grid(size, |x, y| {
@@ -359,6 +364,7 @@ mod tests {
         let fit = fit_pixels(
             &base,
             Size::new(100, 100),
+            Size::new(100, 100),
             Affine::IDENTITY,
             Size::new(25, 25),
         )
@@ -374,6 +380,7 @@ mod tests {
         let small = canvas(Size::new(50, 25), solid(Size::new(50, 25), [1, 2, 3, 255]));
         let out = fit_pixels(
             &small,
+            Size::new(200, 100),
             Size::new(200, 100),
             Affine::IDENTITY,
             Size::new(100, 50),
@@ -392,7 +399,7 @@ mod tests {
         let edits = [Edit::Rotate(1)];
         let transform = display_transform(Size::new(2, 2), Orientation::Normal, &edits);
         let display = display_size(Size::new(2, 2), Orientation::Normal, &edits);
-        let out = fit_pixels(&level, display, transform, display).unwrap();
+        let out = fit_pixels(&level, Size::new(2, 2), display, transform, display).unwrap();
         assert_eq!(&out[0..4], &[0, 0, 255, 255]); // blue
         assert_eq!(&out[4..8], &[255, 0, 0, 255]); // red
         assert_eq!(&out[8..12], &[255, 255, 255, 255]); // white
@@ -406,7 +413,7 @@ mod tests {
         let transform = display_transform(Size::new(2, 2), Orientation::Normal, &edits);
         let display = display_size(Size::new(2, 2), Orientation::Normal, &edits);
         assert_eq!(display, Size::new(1, 2));
-        let out = fit_pixels(&level, display, transform, display).unwrap();
+        let out = fit_pixels(&level, Size::new(2, 2), display, transform, display).unwrap();
         assert_eq!(&out[0..4], &[0, 255, 0, 255]);
         assert_eq!(&out[4..8], &[255, 255, 255, 255]);
     }
@@ -417,7 +424,7 @@ mod tests {
         let level = canvas(size, quad());
         let transform = display_transform(size, Orientation::Normal, &[]);
         let key = TileKey { x: 0, y: 0 };
-        let (px, got) = tile_pixels(&level, size, transform, key, true);
+        let (px, got) = tile_pixels(&level, size, size, transform, key, true);
         assert_eq!(got, size);
         assert_eq!(&px[0..4], &[255, 0, 0, 255]);
         assert_eq!(&px[12..16], &[255, 255, 255, 255]);
@@ -433,6 +440,37 @@ mod tests {
         // A ring tile around a small viewport keeps panning cheap.
         let ring = visible_tile_keys(display, Rect::new(512, 512, 1, 1));
         assert!(ring.len() > 1);
+    }
+
+    #[test]
+    fn rotated_fit_matches_the_upright_reference() {
+        // 4×2 with distinct columns: source (x, y) = x.
+        let mut data = Vec::new();
+        for _ in 0..2 {
+            for x in 0..4u8 {
+                data.extend_from_slice(&[x * 60, 0, 0, 255]);
+            }
+        }
+        let src = canvas(Size::new(4, 2), data);
+        let edits = [Edit::Rotate(1)];
+        let display = display_size(Size::new(4, 2), Orientation::Normal, &edits);
+        let transform = display_transform(Size::new(4, 2), Orientation::Normal, &edits);
+        assert_eq!(display, Size::new(2, 4));
+        let fitted = fit_pixels(&src, Size::new(4, 2), display, transform, display).unwrap();
+        let (expected, expected_size) =
+            output_pixels(&src.data, Size::new(4, 2), Orientation::Normal, &edits);
+        assert_eq!(expected_size, display);
+        assert_eq!(fitted, expected, "rotated fit must match output_pixels");
+        let (tile, tile_size) = tile_pixels(
+            &src,
+            Size::new(4, 2),
+            display,
+            transform,
+            TileKey { x: 0, y: 0 },
+            true,
+        );
+        assert_eq!(tile_size, display);
+        assert_eq!(tile, expected, "one tile must cover the rotated display");
     }
 
     #[test]

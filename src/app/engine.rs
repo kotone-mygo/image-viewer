@@ -1186,10 +1186,10 @@ fn render_view(
             }
             let canvas = Canvas::new(frame.size(), Arc::new(frame.rgba8));
             let result = match pool {
-                Some(pool) => {
-                    pool.install(|| render::fit_pixels(&canvas, display, transform, target))
-                }
-                None => render::fit_pixels(&canvas, display, transform, target),
+                Some(pool) => pool.install(|| {
+                    render::fit_pixels(&canvas, image.meta.size, display, transform, target)
+                }),
+                None => render::fit_pixels(&canvas, image.meta.size, display, transform, target),
             };
             match result {
                 Ok(pixels) if gen.load(Ordering::SeqCst) == image.gen => {
@@ -1246,7 +1246,7 @@ fn render_view(
                     return;
                 }
                 let (pixels, _size) =
-                    render::tile_pixels(&canvas, display, transform, key, nearest);
+                    render::tile_pixels(&canvas, image.meta.size, display, transform, key, nearest);
                 events.send(InternalEvent::TileReady {
                     gen: image.gen,
                     seq,
@@ -1421,8 +1421,9 @@ fn render_frame(
     );
     let canvas = Canvas::new(frame.size(), Arc::new(frame.rgba8));
     let pixels = match pool {
-        Some(pool) => pool.install(|| render::fit_pixels(&canvas, display, transform, target)),
-        None => render::fit_pixels(&canvas, display, transform, target),
+        Some(pool) => pool
+            .install(|| render::fit_pixels(&canvas, image.meta.size, display, transform, target)),
+        None => render::fit_pixels(&canvas, image.meta.size, display, transform, target),
     };
     match pixels {
         Ok(pixels) if gen.load(Ordering::SeqCst) == image.gen => {
@@ -1479,7 +1480,7 @@ fn prefetch_lane(
             let frame = source.frame_scaled(0, long, &cancel)?;
             let canvas = Canvas::new(frame.size(), Arc::new(frame.rgba8));
             let transform = display_transform(meta.size, meta.orientation, &[]);
-            let pixels = render::fit_pixels(&canvas, display, transform, target)?;
+            let pixels = render::fit_pixels(&canvas, meta.size, display, transform, target)?;
             Ok(Some(ViewRender {
                 target,
                 pixels: Arc::new(pixels),
