@@ -851,7 +851,16 @@ fn decode_lane(
                 let Some(image) = active.as_mut() else {
                     continue;
                 };
-                render_view(image, seq, view, &edits, &events, &gen, &rayon_pool);
+                render_view(
+                    image,
+                    seq,
+                    view,
+                    &edits,
+                    &events,
+                    &gen,
+                    &rayon_pool,
+                    &prepared,
+                );
             }
             JobKind::Frame { index, edits } => {
                 let Some(image) = active.as_mut() else {
@@ -1078,12 +1087,17 @@ fn change_page(
 }
 
 /// Decode the current page's pixels and build level 0 on first use.
-fn ensure_detail(image: &mut Active, gen: &AtomicU64) -> Result<(), ViewerError> {
+fn ensure_detail(
+    image: &mut Active,
+    gen: &AtomicU64,
+    prepared: &Mutex<VecDeque<Prepared>>,
+) -> Result<(), ViewerError> {
     if image.detail.is_some() {
         return Ok(());
     }
     let bytes = image.meta.size.area() * 4;
-    if bytes > render::DECODED_BUDGET as u64 {
+    make_room(image, prepared, bytes as usize);
+    if held_pixels(image, prepared).saturating_add(bytes as usize) > render::DECODED_BUDGET {
         return Err(ViewerError::ResourceLimit {
             limit: "512 MB decoded pixels",
             actual: bytes,
@@ -1114,6 +1128,42 @@ fn ensure_detail(image: &mut Active, gen: &AtomicU64) -> Result<(), ViewerError>
     Ok(())
 }
 
+/// Bytes currently held by the engine's pixel caches (spec v1.2 §3.5).
+fn held_pixels(image: &Active, prepared: &Mutex<VecDeque<Prepared>>) -> usize {
+    let views: usize = image.views.iter().map(|view| view.pixels.len()).sum();
+    let detail = image
+        .detail
+        .as_ref()
+        .map(|canvas| canvas.data.len())
+        .unwrap_or(0);
+    let renders: usize = image.renders.iter().map(|r| r.pixels.len()).sum();
+    let neighbours: usize = prepared
+        .lock()
+        .map(|cache| cache.iter().map(|item| item.view.pixels.len()).sum())
+        .unwrap_or(0);
+    views + detail + renders + neighbours
+}
+
+/// Evict down to the per-process budget in the order the spec names: previous
+/// view renders first, then prepared neighbours (spec v1.2 §3.4 step 10).
+fn make_room(image: &mut Active, prepared: &Mutex<VecDeque<Prepared>>, want: usize) {
+    let budget = render::DECODED_BUDGET;
+    while held_pixels(image, prepared).saturating_add(want) > budget {
+        if image.views.len() > 1 {
+            image.views.pop_front();
+            continue;
+        }
+        let evicted = prepared
+            .lock()
+            .map(|mut cache| cache.pop_front().is_some())
+            .unwrap_or(false);
+        if !evicted {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_view(
     image: &mut Active,
     seq: u64,
@@ -1122,6 +1172,7 @@ fn render_view(
     events: &EventSink,
     gen: &AtomicU64,
     pool: &Option<rayon::ThreadPool>,
+    prepared: &Mutex<VecDeque<Prepared>>,
 ) {
     if edits.source_size != image.meta.size || edits.source_size.is_empty() {
         return;
@@ -1157,6 +1208,8 @@ fn render_view(
             // size; the GPU handles the ≤16× upscale (spec v1.2 §3.4).
             let long = target.w.max(target.h).min(display.w.max(display.h)).max(1);
             let page = image.page;
+            // Reserve room before allocating a new view render.
+            make_room(image, prepared, target.area() as usize * 4);
             let cancel = Cancel {
                 generation: gen,
                 expected: image.gen,
@@ -1183,6 +1236,14 @@ fn render_view(
             };
             if gen.load(Ordering::SeqCst) != image.gen {
                 return;
+            }
+            if frame.width > long.saturating_mul(2) || frame.height > long.saturating_mul(2) {
+                tracing::warn!(
+                    width = frame.width,
+                    height = frame.height,
+                    target = long,
+                    "decoder ignored max_dimension; view render will be downscaled"
+                );
             }
             let canvas = Canvas::new(frame.size(), Arc::new(frame.rgba8));
             let result = match pool {
@@ -1227,7 +1288,7 @@ fn render_view(
         }
         ViewRequest::Tiles { rect, scale } => {
             image.last_view = Some(view);
-            if let Err(error) = ensure_detail(image, gen) {
+            if let Err(error) = ensure_detail(image, gen, prepared) {
                 if gen.load(Ordering::SeqCst) == image.gen {
                     events.send(InternalEvent::Failed {
                         gen: image.gen,
