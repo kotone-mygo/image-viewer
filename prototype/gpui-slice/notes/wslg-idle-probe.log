@@ -1,0 +1,18 @@
+# WSLg idle probe excerpt
+# debug build, WSLg Wayland, llvmpipe Vulkan, 2026-12-15
+# source: .worktrees/_scratch/wayfinder/proto-run.log (scratch, not committed)
+
+window/compositor:
+GPUI slice prototype started; compositor="Wayland"
+Selected GPU adapter: "llvmpipe (LLVM 22.1.2, 256 bits)" (Vulkan)
+Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations.
+
+35 seconds idle (crop mode, no input):
+[2026-12-15T07:13:03Z INFO  gpui_slice] idle probe: renders=30 (+0) cpu_ticks=888 (+0)
+[2026-12-15T07:13:08Z INFO  gpui_slice] idle probe: renders=30 (+0) cpu_ticks=888 (+0)
+[2026-12-15T07:13:13Z INFO  gpui_slice] idle probe: renders=30 (+0) cpu_ticks=888 (+0)
+[2026-12-15T07:13:18Z INFO  gpui_slice] idle probe: renders=30 (+0) cpu_ticks=888 (+0)
+[2026-12-15T07:13:23Z INFO  gpui_slice] idle probe: renders=30 (+0) cpu_ticks=888 (+0)
+[2026-12-15T07:13:28Z INFO  gpui_slice] idle probe: renders=30 (+0) cpu_ticks=888 (+0)
+[2026-12-15T07:13:33Z INFO  gpui_slice] idle probe: renders=30 (+0) cpu_ticks=888 (+0)
+[2026-12-15T07:13:38Z INFO  gpui_slice] idle probe: renders=30 (+0) cpu_ticks=888 (+0)
