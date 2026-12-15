@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::base::{
     Button, Checkbox, CheckboxIndicator, CheckboxState, Dialog, DialogPopup, Input, Select,
-    v_virtual_list,
+    VirtualListScrollHandle, v_virtual_list,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -268,6 +268,7 @@ pub struct ProtoApp {
     root_focus: FocusHandle,
     modal_focus: FocusHandle,
     canvas_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    list_scroll: VirtualListScrollHandle,
     drag: Option<DragState>,
     settings_open: bool,
     open_select: Option<SelectKind>,
@@ -310,6 +311,7 @@ impl ProtoApp {
                 point(px(0.), px(0.)),
                 size(px(0.), px(0.)),
             ))),
+            list_scroll: VirtualListScrollHandle::new(),
             drag: None,
             settings_open: false,
             open_select: None,
@@ -386,6 +388,8 @@ impl ProtoApp {
         self.zoom = Zoom::Fit;
         self.pan = point(px(0.), px(0.));
         self.status = None;
+        self.list_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
         self.focus_root(window, cx);
         cx.notify();
     }
@@ -670,6 +674,10 @@ impl ProtoApp {
             }
             Cmd::ToggleList => {
                 self.show_list = !self.show_list;
+                if self.show_list {
+                    self.list_scroll
+                        .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+                }
                 cx.notify();
             }
             Cmd::Settings => self.open_settings(window, cx),
@@ -1134,6 +1142,7 @@ impl ProtoApp {
                 })
                 .collect()
         })
+        .track_scroll(&self.list_scroll)
         .size_full();
 
         let folder_entity = Entity::clone(entity);
@@ -1442,6 +1451,8 @@ impl ProtoApp {
                                     this.show_list = true;
                                     this.show_hidden = false;
                                     this.open_select = None;
+                                    this.list_scroll
+                                        .scroll_to_item(this.selected, ScrollStrategy::Nearest);
                                     cx.notify();
                                 });
                             })
@@ -1497,6 +1508,10 @@ impl ProtoApp {
                         this.show_hidden = value;
                     } else {
                         this.show_list = value;
+                        if value {
+                            this.list_scroll
+                                .scroll_to_item(this.selected, ScrollStrategy::Nearest);
+                        }
                     }
                     cx.notify();
                 });

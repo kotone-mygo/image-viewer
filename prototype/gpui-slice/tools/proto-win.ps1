@@ -6,7 +6,8 @@ param(
     [int]$X = 0,
     [int]$Y = 0,
     [int]$X2 = 0,
-    [int]$Y2 = 0
+    [int]$Y2 = 0,
+    [int]$WheelDelta = 120
 )
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -99,8 +100,8 @@ switch ($Action) {
         Write-Output "dragged $X,$Y -> $X2,$Y2"
     }
     "wheel" {
-        [Win]::Wheel($r.Left + $X, $r.Top + $Y, 120)
-        Write-Output "wheeled +120 at $X,$Y"
+        [Win]::Wheel($r.Left + $X, $r.Top + $Y, $WheelDelta)
+        Write-Output "wheeled $WheelDelta at $X,$Y"
     }
     "keys" {
         [System.Windows.Forms.SendKeys]::SendWait($Keys)
