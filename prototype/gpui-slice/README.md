@@ -96,7 +96,7 @@
 - **`gpui-base::Select` 只有行為與 a11y，沒有 trigger／定位層**：它需要應用自己畫 trigger 與 popup。原型把 menu 放在 Select 的 normal flow 裡（inline），所以展開時下方內容會被推開；正式實作需要 anchored overlay（`Popup`／`Positioner` 或 `deferred`＋trigger bounds），並補上鍵盤選項導覽。
 - **沒有內建可拖曳數值欄位**：`Input` 可以打字，但 `NumberInput` 沒有 egui `DragValue` 的手勢。原型把整個欄位拆成可拖曳的字母標籤＋`Input`；正式版要讓整個數值區域可拖曳，或至少用 pointer capture 取得一致的拖曳體驗。
 - **base 元件的 focus 外觀要自己做**：`Button`／`Checkbox`／`Select` 有 focus handle／tab stop，但沒有預設 focus ring；原型也沒有補，所以鍵盤焦點看不到。上面只做了「Tab 後 Space 關閉 modal」的粗測；完整的 focus trap、逐站 Tab 循環與焦點還原仍需要正式實作與測試。
-- **清單捲動與自動 reveal**：`v_virtual_list` 本身可用滾輪捲動；原型也已用 `VirtualListScrollHandle::scroll_to_item(..., ScrollStrategy::Nearest)` 在換圖時把選取列拉進視野。現行的 egui 版其實已經有 `scroll_to_selection`（設定垂直 offset 讓選取列出現，位於清單靠上約 80 px）；這是原型先前漏掉的 parity，不是新功能。正式版要保留這個行為，並決定要像現行版一樣把選取列放在靠上位置，還是像原型一樣只做最小捲動（Nearest）；原型沒有畫可視 scrollbar，正式版要用 base `Scrollbar` 補上。
+- **清單捲動與自動 reveal**：`v_virtual_list` 本身可用滾輪捲動；原型用 `VirtualListScrollHandle::scroll_to_item(..., ScrollStrategy::Nearest)` 在換圖時把選取列拉進視野。現行的 egui 版其實已經有 `scroll_to_selection`（設定垂直 offset 讓選取列出現，位於清單靠上約 80 px）；這是原型先前漏掉的 parity，不是新功能。**決策：正式版採用 Nearest（只在選取列看不見時才捲動），不沿用現行版固定把選取列放到靠上的 offset。** 原型沒有畫可視 scrollbar，正式版要用 base `Scrollbar` 補上。
 - **滾輪單位要和規格對齊**：在這台 WSLg 上，兩次滾輪 notch 讓 26% 變成 47%，比規格的每 notch 1.1× 大很多；GPUI 的 `ScrollDelta` 單位需要正規化，不能直接把 lines 當成 1。
 - **GPUI 影像層**：`RenderImage` 可以吃 CPU BGRA、以 `paint_image` 畫任意 bounds 並依 canvas clip；沒有可變 texture handle、adapter texture 上限或 VRAM 查詢；tile 與預算仍是 app 自己的帳。原型用「每張圖預先切 512² tiles＋每個 tile 一個 `RenderImage`」驗證了路線，但沒有做淘汰、adapter 極限或大圖記憶體 gate。
 - **WSLg Wayland 沒有標題列**：與研究一致。這在正式版是已接受的限制。
